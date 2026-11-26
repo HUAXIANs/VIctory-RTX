@@ -2719,9 +2719,11 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             return;
         };
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
+        // Two records of 32,768 x 32 groups = 2^20 groups = 2^26 threads each
+        // fill the 2^27 budget exactly even with `VICTORY_INDIRECT_REST=0`.
         unsafe {
             for i in 0..3 {
-                let words = [65535u32, 16, 1];
+                let words = [32768u32, 32, 1];
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -3204,7 +3206,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            let expected = if rest() != 0 {
+                BUDGET.min((1 << 26) * times * records as u32)
+            } else {
+                (1 << 26) * times * filled as u32
+            };
+            assert_eq!(spent, expected);
         }
     }
 
