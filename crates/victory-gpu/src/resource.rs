@@ -1698,7 +1698,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // used.
         Some([budget, used, ..]) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+                < budget / 100 * room_percent(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1762,14 +1762,17 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
+fn room_percent(budget: u64) -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let custom = *OVERRIDE.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
-    })
+            .map(|percent| percent.clamp(50, 97))
+    });
+    // On <= 14 GiB GPUs (e.g. 12 GB RTX 5070 Ti), reserve ~16% headroom so
+    // sudden scene render-target spikes never push WDDM over budget.
+    custom.unwrap_or(if budget <= 14 << 30 { 84 } else { 90 })
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture

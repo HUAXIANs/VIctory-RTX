@@ -506,12 +506,18 @@ pub fn emit(
                 }
             }
         }
-        // Enabled by default on Wave32 hosts (`VICTORY_WAVE_WIDE=0` turns it off):
-        // multi-wave groups (`group > 64`) with divergent wave-wide branches use
-        // per-console-wave `SpinSync` arrival counters instead of hardware group
-        // barriers, avoiding cross-wave deadlocks while eliminating Wave64
-        // pipeline refusals on NVIDIA GPUs.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0");
+        // Off before local waves unless explicitly asked (`VICTORY_WAVE_WIDE=1`):
+        // widening `ptfx_CS_lightAtlas_Sprite` (`2561af9577c47289`, `group=64`)
+        // ahead of local waves caused a 10s TDR GPU hang (commit `e9765a73`).
+        // As a last-resort fallback after `local_waves_any`, widening with
+        // bounded `SpinSync` stays enabled by default (`VICTORY_WAVE_WIDE=0`
+        // disables it) so multi-wave shaders that `local_waves` cannot handle
+        // (`02384a60fda6f2d0`, `2da4beb386509b77`, `369cbe906ea72764`) still
+        // translate cleanly to Wave32 on NVIDIA with zero refusals.
+        let wide_env = std::env::var_os("VICTORY_WAVE_WIDE");
+        let wide_before = wide_env.as_deref().is_some_and(|v| v == "1");
+        let wide_fallback = wide_env.as_deref().is_none_or(|v| v != "0");
+        let mut deep_saved = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -530,12 +536,12 @@ pub fn emit(
                         return again.map(|(shader, _)| shader);
                     }
                 }
-                // Still stopped where not every lane runs: the per-lane branches around
-                // those places taken as the console takes them, by the whole wave at once
-                // ([`widen`]), at two group barriers per such branch.
-                if wide_on {
+                deep_saved = deep;
+                // Still stopped where not every lane runs: when explicitly requested via
+                // `VICTORY_WAVE_WIDE=1`, try wave-wide branches before approximate local waves.
+                if wide_before {
                     let bases = [
-                        deep.as_ref().map(|f| &f.0),
+                        deep_saved.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
@@ -590,6 +596,23 @@ pub fn emit(
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
+                }
+            }
+        }
+        // Final fallback: for shaders that still cannot emit Wave32 even with local waves
+        // (e.g. LDS read+write in a lane-branch region), widen branches with bounded SpinSync.
+        if wide_fallback && !wide_before {
+            let bases = [
+                deep_saved.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            for base in bases.into_iter().flatten() {
+                let again = widen(c, native, base, why);
+                report("wave-wide branches (fallback)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
                 }
             }
         }
@@ -648,7 +671,8 @@ fn widen(
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // Per-console-wave arrival-counter sync (`SpinSync`) handles multi-wave groups too.
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() >= 64 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);

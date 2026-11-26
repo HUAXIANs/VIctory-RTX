@@ -153,7 +153,18 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    if budget <= 14 << 30 {
+        // 8-12 GiB cards (e.g. RTX 5070 Ti 12 GB) have far less absolute
+        // headroom than 24 GiB cards: start evicting idle textures earlier so
+        // scene transitions never push WDDM past 100% budget.
+        if used < share(76) {
+            (KEPT_MS, u64::MAX)
+        } else if used < share(84) {
+            (3_000, used - share(72))
+        } else {
+            (1_000, used - share(70))
+        }
+    } else if used < share(88) {
         (KEPT_MS, u64::MAX)
     } else if used < share(95) {
         (IDLE_MS, used - share(85))
@@ -3187,12 +3198,27 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Completed submissions kept in `line.landed` before their host command lists
+/// are reset and recycled: `VICTORY_LAND_LAG` (default `bury_lag().min(8)`).
+/// Keeping 64 completed submissions un-reset bloated live command allocators to
+/// ~1,900 lists (~5 GB) and pinned VRAM texture references against eviction on
+/// 12 GB GPUs, while `RETIRED` still holds dropped resources for `bury_lag()`.
+fn land_lag() -> usize {
+    static LAG: OnceLock<usize> = OnceLock::new();
+    *LAG.get_or_init(|| {
+        std::env::var("VICTORY_LAND_LAG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| (bury_lag() as usize).min(8))
+    })
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = line.landed.len().saturating_sub(land_lag());
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
@@ -4851,10 +4877,16 @@ impl Host {
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
-                Late::Run(flight) => {
+                Late::Run(mut flight) => {
                     last = flight.number;
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
+                    }
+                    // Free each completed list's private dynamic descriptor
+                    // slots immediately so capped 1,000,000-slot heaps (NVIDIA)
+                    // never starve waiting for delayed list recycling.
+                    for list in &mut flight.lists {
+                        list.tables_done();
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -5321,10 +5353,13 @@ impl Host {
             let mut landed = Vec::new();
             for item in items {
                 match item {
-                    Late::Run(flight) => {
+                    Late::Run(mut flight) => {
                         last = flight.number;
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
+                        }
+                        for list in &mut flight.lists {
+                            list.tables_done();
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
@@ -8467,13 +8502,21 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
+
+/// Whether presents synchronize to vblank (`VICTORY_VSYNC=1`, on by default
+/// for smooth jitter-free video and frame pacing; `=0` uses allow-tearing).
+fn vsync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VSYNC").is_none_or(|v| v != "0"))
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    tearing: bool,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -8827,9 +8870,14 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
+            let resize_flags = if p.tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, resize_flags)
             };
             match resized {
                 Ok(()) => {
@@ -8934,7 +8982,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let (sync_interval, present_flags) = if vsync() {
+                (1, DXGI_PRESENT(0))
+            } else if p.tearing {
+                (0, DXGI_PRESENT_ALLOW_TEARING)
+            } else {
+                (0, DXGI_PRESENT(0))
+            };
+            let _ = p.swap_chain.Present(sync_interval, present_flags);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -8961,6 +9016,16 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|f5| {
+                let mut allow: u32 = 0;
+                f5.CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&raw mut allow).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+                .is_ok()
+                    && allow != 0
+            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -8972,6 +9037,11 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = factory
@@ -8979,13 +9049,22 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                tearing,
+                vsync = vsync(),
+                buffers = BUFFERS,
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 width,
                 height,
                 format,
+                tearing,
                 copy,
                 ahead: Vec::new(),
                 hwnd,

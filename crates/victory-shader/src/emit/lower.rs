@@ -1756,7 +1756,7 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             let waves = group.div_ceil(64);
                             let use_spin = !LOCAL_WAVES.get()
-                                && group > 64
+                                && group >= 64
                                 && (crosses || split_lds)
                                 && wide_div.iter().any(|&d| d);
                             if use_spin {
