@@ -527,6 +527,7 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_FAULTS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
+                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_TWINS
                             || slot == victory_shader::emit::SLOT_ADDRS
                             || slot == victory_shader::emit::SLOT_MEMORY

@@ -204,9 +204,9 @@ impl Detached {
         &self.host
     }
 
-    /// Releases the list's private dynamic descriptor slots once its GPU
-    /// submission has completed, without waiting for delayed list recycling.
-    pub(crate) fn tables_done(&mut self) {
+    /// Releases this list's dynamic descriptor slots once its GPU submission
+    /// has completed, without waiting for the full `bury_lag` allocator delay.
+    pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
 }
