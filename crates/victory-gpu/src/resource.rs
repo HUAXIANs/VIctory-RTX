@@ -1789,11 +1789,11 @@ fn room_percent(budget: u64) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|percent| percent.clamp(50, 97))
     });
-    // On <= 14 GiB cards, stop allocating new streaming textures at 85% of the
-    // live WDDM budget so driver/DWM/swapchain spikes never cross the ~90-92%
-    // WDDM paging cliff (which triples GPU frame time over PCIe).
-    let default = if budget <= 14 << 30 { 85 } else { 90 };
-    custom.unwrap_or(default)
+    // Align with upstream/cool_fox: 90% of the live WDDM budget leaves ~1.1 GiB
+    // of driver/DWM/swapchain headroom on 12 GB cards without artificially
+    // starving high-resolution streaming mip levels.
+    let _ = budget;
+    custom.unwrap_or(90)
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture

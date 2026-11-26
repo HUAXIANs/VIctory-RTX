@@ -106,21 +106,20 @@ pub(crate) fn sky_drawn(image: usize) {
     }
 }
 
-/// Sky-dome following curve `[gain, least, power]` (default off to match
-/// `cool_fox` and preserve indoor lighting contrast; `VICTORY_AMBIENT_SKY=1`
-/// or `gain,least,power` enables sky anchoring).
+/// Sky-dome following curve `[gain, least, power]` (`VICTORY_AMBIENT_SKY=0`/`off`
+/// disables sky anchoring; default `[0.36, 0.05, 0.4]` from Belobug `4f62c2a`).
 fn sky_follow() -> Option<[f32; 3]> {
     static SET: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *SET.get_or_init(|| {
+        let mut follow = [0.36f32, 0.05, 0.4];
         let Ok(set) = std::env::var("VICTORY_AMBIENT_SKY") else {
-            return None;
+            return Some(follow);
         };
         let t = set.trim();
-        if t.is_empty() || t == "off" || t == "0" {
+        if t == "off" || t == "0" {
             return None;
         }
-        let mut follow = [0.36f32, 0.05, 0.4];
-        if t != "1" && t != "on" {
+        if !t.is_empty() && t != "1" && t != "on" {
             for (to, v) in follow.iter_mut().zip(t.split(',')) {
                 if let Ok(v) = v.trim().parse::<f32>()
                     && v.is_finite()
@@ -207,36 +206,36 @@ fn air() -> f32 {
 }
 
 /// Maximum reflection brightness relative to the live ambient radiance when
-/// rays do not run (`VICTORY_AMBIENT_REFLECT=<multiple>`, default `0.0`: off,
-/// matching `cool_fox` so temporal reflection history `CS_UpdateHistory` is not
-/// crushed into flat plateaus).
+/// rays do not run (`VICTORY_AMBIENT_REFLECT=<multiple>`, default `0.5`; `0`
+/// leaves reflections untouched).
 fn reflect_cap() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let Ok(set) = std::env::var("VICTORY_AMBIENT_REFLECT") else {
-            return 0.0;
+            return 0.5;
         };
         set.trim()
             .parse()
             .ok()
             .filter(|v: &f32| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0)
+            .unwrap_or(0.5)
     })
 }
 
 /// Minimum reflection brightness relative to the ambient light when rays do not
-/// run (`VICTORY_AMBIENT_REFLECT_FLOOR=<multiple>`, default `0.0`: off).
+/// run (`VICTORY_AMBIENT_REFLECT_FLOOR=<multiple>`, default `0.15`, Belobug
+/// `c3bd561`: keeps outdoor water and glass from crushing pitch black).
 fn reflect_floor() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let Ok(set) = std::env::var("VICTORY_AMBIENT_REFLECT_FLOOR") else {
-            return 0.0;
+            return 0.15;
         };
         set.trim()
             .parse()
             .ok()
             .filter(|v: &f32| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0)
+            .unwrap_or(0.15)
     })
 }
 

@@ -159,16 +159,15 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     let share = |percent: u64| budget / 100 * percent;
     if budget <= 14 << 30 {
         // 8-12 GiB cards (e.g. RTX 5070 Ti 12 GB) run with levels-on-demand
-        // enabled; WDDM begins demoting active GPU resources over PCIe past
-        // ~90% of the live budget (which dynamically shrinks down to ~9.8 GiB).
-        // Keep textures steady below 84%, evict >= 5s idle textures gently
-        // above 84%, and hold strictly below WDDM's 90% paging cliff.
-        if used < share(84) {
+        // enabled; keep textures steady up to 88% (aligned with room_percent=90%
+        // so active textures never thrash), gently evict >= 5s idle textures
+        // above 88%, and hold strictly below WDDM's paging cliff above 92%.
+        if used < share(88) {
             (KEPT_MS, u64::MAX)
-        } else if used < share(90) {
-            (IDLE_MS, used - share(80))
+        } else if used < share(92) {
+            (IDLE_MS, used - share(84))
         } else {
-            (2_000, used - share(78))
+            (2_000, used - share(82))
         }
     } else if used < share(88) {
         (KEPT_MS, u64::MAX)

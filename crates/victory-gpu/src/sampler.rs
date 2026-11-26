@@ -27,7 +27,9 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    /// `aniso_point_mip`: the host filters anisotropically with point mips
+    /// ([`aniso_point_mip`], #2031).
+    fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -43,7 +45,7 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            if self.mip != 2 && aniso_point_mip { 0x54 } else { 0x55 }
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -99,11 +101,30 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Whether the host device supports anisotropic filtering with point mips
+/// (`D3D12_OPTIONS19::AnisotropicFilterWithPointMipSupported`, #2031).
+pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: plain feature query into a struct of its exact size.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut opts).cast(),
+                size_of_val(&opts) as u32,
+            )
+        }
+        .is_ok();
+        ok && opts.AnisoFilterWithPointMipSupported.as_bool()
+    })
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
-pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -118,7 +139,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host(aniso_point_mip)
 }
 
 #[cfg(test)]
@@ -133,16 +154,31 @@ mod tests {
         w[3] = 2; // linear mips
         w[6..9].copy_from_slice(&[3, 3, 3]);
         w[10] = 1000.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.Filter.0, 0x5, "min point, mag and mip linear");
         assert_eq!(d.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         assert_eq!(d.MaxLOD, 1000.0);
         // A less-or-equal test makes a comparison sampler; never does not.
         w[16] = 4;
-        assert_eq!(console(&w).Filter.0, 0x85);
-        assert_eq!(console(&w).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        assert_eq!(console(&w, true).Filter.0, 0x85);
+        assert_eq!(console(&w, true).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
         w[16] = 1;
-        assert_eq!(console(&w).Filter.0, 0x5);
+        assert_eq!(console(&w, true).Filter.0, 0x5);
+    }
+
+    #[test]
+    fn anisotropic_samplers_keep_point_mips_where_the_host_can() {
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[13]) = (3, 3, 8);
+        for (mip, supported, filter) in [
+            (0, true, 0x54),
+            (1, true, 0x54),
+            (2, true, 0x55),
+            (1, false, 0x55),
+        ] {
+            w[3] = mip;
+            assert_eq!(console(&w, supported).Filter.0, filter);
+        }
     }
 
     #[test]
@@ -151,38 +187,38 @@ mod tests {
         w[3] = 0; // mip none
         w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
 
         w[9] = f32::INFINITY.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();
         w[10] = 1.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 4.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = f32::INFINITY.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, D3D12_FLOAT32_MAX));
 
         w[9] = 2.5f32.to_bits();
         w[10] = f32::NAN.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (2.5, 2.5));
 
         w[9] = f32::NEG_INFINITY.to_bits();
         w[10] = f32::NEG_INFINITY.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(
             (d.MinLOD, d.MaxLOD),
             (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
@@ -195,7 +231,7 @@ mod tests {
         w[6..9].copy_from_slice(&[0, 6, 3]);
         w[11] = 24.0f32.to_bits();
         w[16] = 99;
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
@@ -206,7 +242,7 @@ mod tests {
         w[11] = (-24.0f32).to_bits();
         w[5] = 1; // minimum reduction
         w[16] = 4; // less-or-equal, ignored when reduction != 1
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
 
@@ -214,7 +250,7 @@ mod tests {
         w[5] = 0; // plain mode, reduction == 1 from compare == 4
         w[6..9].copy_from_slice(&[1, 4, 5]);
         w[16] = 4;
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.MipLODBias, 0.0);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],

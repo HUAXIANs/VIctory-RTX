@@ -301,6 +301,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&shader::raw_twin_table().to_le_bytes());
+    out.push(u8::from(lower::intersect::bvh_no_hit()));
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
@@ -538,21 +539,20 @@ pub fn emit(
                 }
             }
         }
-        // Default (`last` / unset): try all barrier-free Wave32 and per-warp `local waves`
-        // forms first (matching `cool_fox` and upstream PR #1141) so core lighting, screen-probe,
-        // shadow, skinning, and post-FX compute shaders keep intact hardware group barriers and
-        // never enter `SpinSync`. Only the two verified single-wave (`group == 64`) scene kernels,
-        // `driver_loop` (`ACCC`), and shaders that cannot lower any other way (`wide_fallback`)
-        // use wave-wide branch widening. Explicit `VICTORY_WAVE_WIDE=1` forces widening early;
-        // `VICTORY_WAVE_WIDE=0` disables it completely.
+        // Default (unset): single-wave (`group == 64`) compute shaders always try
+        // exact wave-wide branch widening BEFORE approximate `local waves`, because
+        // `group == 64` uses pure hardware `GroupMemoryBarrierWithGroupSync` (zero
+        // `SpinSync`, zero timeout risk, 100% exact 64-lane tiles for ScreenProbes,
+        // lighting, shadows, and post-FX). Multi-wave (`group > 64`) shaders try
+        // barrier-free/local forms first and only enter `SpinSync` as `wide_fallback`
+        // (or when `VICTORY_WAVE_WIDE=1` is set). `VICTORY_WAVE_WIDE=0` disables
+        // widening completely; `VICTORY_WAVE_WIDE=last` forces fallback-only mode.
         let wide_env = std::env::var_os("VICTORY_WAVE_WIDE");
-        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-            && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-            );
-        let wide_before = wide_env.as_deref().map_or(scene_kernel, |v| v == "1");
+        let single_wave_group = matches!(
+            native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64
+        );
+        let wide_before = wide_env.as_deref().map_or(single_wave_group, |v| v == "1");
         let wide_fallback = wide_env.as_deref().is_none_or(|v| v != "0");
         let driver_loop = wide_env.is_none()
             && c.part(FourCC::DXIL).is_none()

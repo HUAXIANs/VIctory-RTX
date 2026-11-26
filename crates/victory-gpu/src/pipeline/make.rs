@@ -89,18 +89,22 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
-/// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+/// launch so cutscene lighting, tiling, ambient GI stand-in, and bakes never
+/// miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
-        matches!(
-            s.hash.as_str(),
-            "970c4fbb3b017c0e"
-                | "068c90badc86f1fd"
-                | "e4a7e088c7780ce8"
-                | "ebe4e53f031f5249"
-                | "2cc4c197ee29e291"
-                | "369cbe906ea72764"
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        s.ambient.is_some()
+            || s.draws_sky
+            || matches!(
+                s.hash.as_str(),
+                "970c4fbb3b017c0e"
+                    | "068c90badc86f1fd"
+                    | "e4a7e088c7780ce8"
+                    | "ebe4e53f031f5249"
+                    | "2cc4c197ee29e291"
+                    | "369cbe906ea72764"
+            )
+            || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
             || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&s.hash.as_str())
     })
 }

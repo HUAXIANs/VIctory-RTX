@@ -111,6 +111,17 @@ impl Made {
     }
 }
 
+/// Deduplication key for an interned raw twin descriptor in [`TwinPool`].
+/// Every live buffer slot keeps an `ID3D12Resource` clone in `HostHeap::kept`,
+/// so while any slot references `(gpu, dwords, pair)` that GPU VA range stays
+/// live and unambiguous.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct TwinKey {
+    gpu: u64,
+    dwords: u32,
+    pair: bool,
+}
+
 /// Routing classification of the raw twin produced by [`make_twinned`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TwinKind {
@@ -122,42 +133,127 @@ enum TwinKind {
     /// Primary slot is a raw UAV; the staged twin descriptor is a raw SRV of
     /// the same bytes (for picked SRV loads in portable twin-table mode) or a
     /// raw UAV (in uncapped direct-twin mode).
-    SelfRawUav,
+    SelfRawUav(TwinKey),
     /// The staged twin descriptor is a raw SRV (primary slot is typed or
     /// structured), starting `bias` bytes (`0, 4, 8, 12`) past its 16-byte-aligned
     /// raw view start.
-    TwinSrv(u8),
-    /// The staged twin descriptor is a raw UAV (primary slot is typed or
-    /// structured UAV), starting `bias` bytes (`0, 4, 8, 12`) past its 16-byte-aligned
-    /// raw view start.
-    TwinUav(u8),
+    TwinSrv(u8, TwinKey),
+    /// The staged twin descriptors are a `[raw_uav, raw_srv]` pair (primary slot
+    /// is a typed or structured UAV), starting `bias` bytes (`0, 4, 8, 12`) past
+    /// its 16-byte-aligned raw view start.
+    TwinUav(u8, TwinKey),
     /// Primary slot is a CBV; the staged twin descriptor is a raw SRV
     /// (portable twin-table mode) or a CBV (uncapped mode).
-    Cbv,
+    Cbv(TwinKey),
     /// Primary slot is a CBV that needs no raw SRV twin in portable twin-table
     /// mode: `SLOT_TWINS[index]` records `TWIN_IS_CBV | null_srv` with zero
     /// `TwinPool` allocation.
     CbvOnly,
 }
 
-/// Pool of dedicated raw-twin descriptor slots inside a capped shader-visible
-/// view heap (e.g. NVIDIA's 1,000,000-slot limit). Freed slots are recycled
-/// only after every submission in flight at retirement has finished.
+/// Ref-counted, interned pool of dedicated raw-twin descriptor slots inside a
+/// capped shader-visible view heap (e.g. NVIDIA's 1,000,000-slot limit).
+/// Partitioned into single slots `[base .. pair_base)` (for `TwinSrv`,
+/// `SelfRawUav`, `Cbv`) and contiguous 2-slot pairs `[pair_base .. end)` (for
+/// `TwinUav`: `[raw_uav, raw_srv]` so picked SRV loads read `raw_slot + 1`).
+/// Identical `(gpu, dwords, pair)` raw twins share one pool slot across all
+/// title and dynamic descriptor tables; slots whose refcount reaches zero are
+/// recycled only after every submission in flight at retirement has finished.
 struct TwinPool {
+    base: u32,
+    pair_base: u32,
     end: u32,
     next: u32,
+    next_pair: u32,
     free: Vec<u32>,
+    free_pairs: Vec<u32>,
     retired: std::collections::VecDeque<(u64, u32)>,
+    retired_pairs: std::collections::VecDeque<(u64, u32)>,
+    intern: std::collections::HashMap<TwinKey, (u32, u32)>,
+    slot_keys: Vec<Option<TwinKey>>,
+    hits: u64,
+    misses: u64,
+    live_singles: u32,
+    peak_singles: u32,
+    live_pairs: u32,
+    peak_pairs: u32,
 }
 
 impl TwinPool {
-    fn new(base: u32, end: u32) -> Self {
+    fn new(base: u32, pair_base: u32, end: u32) -> Self {
+        let span = end.saturating_sub(base) as usize;
         Self {
+            base,
+            pair_base,
             end,
             next: base,
+            next_pair: pair_base,
             free: Vec::new(),
+            free_pairs: Vec::new(),
             retired: std::collections::VecDeque::new(),
+            retired_pairs: std::collections::VecDeque::new(),
+            intern: std::collections::HashMap::new(),
+            slot_keys: vec![None; span],
+            hits: 0,
+            misses: 0,
+            live_singles: 0,
+            peak_singles: 0,
+            live_pairs: 0,
+            peak_pairs: 0,
         }
+    }
+
+    fn key_of(&self, slot: u32) -> Option<TwinKey> {
+        let idx = slot.checked_sub(self.base)? as usize;
+        self.slot_keys.get(idx).copied().flatten()
+    }
+
+    fn acquire(&mut self, key: TwinKey) -> Option<(u32, bool)> {
+        if let Some(&mut (slot, ref mut refs)) = self.intern.get_mut(&key) {
+            *refs += 1;
+            self.hits += 1;
+            return Some((slot, false));
+        }
+        let slot = if key.pair { self.alloc_pair()? } else { self.alloc()? };
+        self.misses += 1;
+        if key.pair {
+            self.live_pairs += 1;
+            self.peak_pairs = self.peak_pairs.max(self.live_pairs);
+        } else {
+            self.live_singles += 1;
+            self.peak_singles = self.peak_singles.max(self.live_singles);
+        }
+        self.intern.insert(key, (slot, 1));
+        if let Some(cell) = self.slot_keys.get_mut((slot - self.base) as usize) {
+            *cell = Some(key);
+        }
+        Some((slot, true))
+    }
+
+    fn release_slot(&mut self, slot: u32, _immediate: bool) {
+        let Some(idx) = slot.checked_sub(self.base).map(|d| d as usize) else {
+            return;
+        };
+        let Some(key) = self.slot_keys.get(idx).copied().flatten() else {
+            self.release_raw(slot, _immediate);
+            return;
+        };
+        if let Some(entry) = self.intern.get_mut(&key) {
+            if entry.1 > 1 {
+                entry.1 -= 1;
+                return;
+            }
+            self.intern.remove(&key);
+        }
+        self.slot_keys[idx] = None;
+        if key.pair {
+            self.live_pairs = self.live_pairs.saturating_sub(1);
+        } else {
+            self.live_singles = self.live_singles.saturating_sub(1);
+        }
+        // Always defer recycling until in-flight GPU submissions finish because
+        // an interned slot may have been shared with a title-heap or other list.
+        self.release_raw(slot, false);
     }
 
     fn alloc(&mut self) -> Option<u32> {
@@ -173,22 +269,70 @@ impl TwinPool {
         if let Some(slot) = self.free.pop() {
             return Some(slot);
         }
-        if self.next < self.end {
+        if self.next < self.pair_base {
             let slot = self.next;
             self.next += 1;
             return Some(slot);
         }
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("portable raw twin pool exhausted; falling back to null raw view"));
+        ONCE.call_once(|| {
+            tracing::warn!(
+                live_singles = self.live_singles,
+                peak_singles = self.peak_singles,
+                hits = self.hits,
+                misses = self.misses,
+                "portable raw twin pool exhausted; falling back to null raw view"
+            );
+        });
         None
     }
 
-    fn release(&mut self, slot: u32, immediate: bool) {
+    fn alloc_pair(&mut self) -> Option<u32> {
+        if let Some(slot) = self.free_pairs.pop() {
+            return Some(slot);
+        }
+        let finished = crate::host::submissions().1;
+        while self.retired_pairs.front().is_some_and(|&(at, _)| at <= finished) {
+            if let Some((_, slot)) = self.retired_pairs.pop_front() {
+                self.free_pairs.push(slot);
+            }
+        }
+        if let Some(slot) = self.free_pairs.pop() {
+            return Some(slot);
+        }
+        if self.next_pair + 2 <= self.end {
+            let slot = self.next_pair;
+            self.next_pair += 2;
+            return Some(slot);
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                live_pairs = self.live_pairs,
+                peak_pairs = self.peak_pairs,
+                hits = self.hits,
+                misses = self.misses,
+                "portable raw twin UAV-pair pool exhausted; falling back to null raw view"
+            );
+        });
+        None
+    }
+
+    fn release_raw(&mut self, slot: u32, immediate: bool) {
+        let is_pair = slot >= self.pair_base;
         if immediate {
-            self.free.push(slot);
+            if is_pair {
+                self.free_pairs.push(slot);
+            } else {
+                self.free.push(slot);
+            }
         } else {
             let at = crate::host::submissions().0 + crate::queue::queued();
-            self.retired.push_back((at, slot));
+            if is_pair {
+                self.retired_pairs.push_back((at, slot));
+            } else {
+                self.retired.push_back((at, slot));
+            }
         }
     }
 }
@@ -1457,20 +1601,14 @@ fn view_home(
         return shadow;
     }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
-    let need_raw_align = if victory_shader::emit::raw_twin_table() != 0 {
-        // On capped heaps with portable twin table (`VICTORY_RAW_TWIN_TABLE=1`),
-        // +4/+8/+12 byte offsets use the 4-bit bias; only odd non-4-byte offsets
-        // need an aligned `exact` copy.
-        !offset.is_multiple_of(4) && len > 0 && len <= 4 << 20
-    } else if victory_shader::emit::raw_views() == 0 {
-        // Without raw twins (NVIDIA 1,000,000-slot capped heaps), structured
-        // views must start on a 16-byte boundary so `raw_window` converts them
-        // in-place to `R32_TYPELESS | RAW` (NVIDIA returns zeros for raw loads
-        // through structured descriptors).
-        stride > 0 && !offset.is_multiple_of(16) && len > 0 && len <= 4 << 20
-    } else {
-        false
-    };
+    // On capped heaps (NVIDIA portable twin table), +4/+8/+12 byte offsets are
+    // handled directly in `SLOT_TWINS` via the 4-bit byte bias with zero copies.
+    // Only rare non-4-byte offsets (odd R8/R16 typed views) need an aligned
+    // `exact` copy so every raw twin starts on a legal 4-byte boundary.
+    let need_raw_align = victory_shader::emit::raw_twin_table() != 0
+        && !offset.is_multiple_of(4)
+        && len > 0
+        && len <= 4 << 20;
     if !off_elements(offset, stride, raw, element) && !need_raw_align {
         return shadow;
     }
@@ -1652,14 +1790,14 @@ pub(crate) fn probe_view_limit() {
         };
         let direct_twins = raw_twins() && fits(2 * RAW_TWINS);
         let uncapped = direct_twins || fits(UNCAPPED_VIEWS);
-        // On capped 1,000,000-slot heaps (NVIDIA), default to direct in-place
-        // `raw_window` + aligned `view_home` with full `2^18` dynamic slots
-        // (matching `cool_fox` / `victory-fork` on RTX 50-series) and zero
-        // `SLOT_TWINS` / `TwinPool` indirection. `VICTORY_RAW_TWIN_TABLE=1`
-        // opts into the compact twin-table path for explicit testing.
+        // On capped 1,000,000-slot heaps (NVIDIA), default to the portable
+        // raw-twin table (`SLOT_TWINS`) so typed SRVs, structured buffers >4 MiB,
+        // and structured/typed UAVs all get valid `R32_TYPELESS | RAW` twins
+        // instead of returning zeros on `rawBufferLoad` (`VICTORY_RAW_TWIN_TABLE=0`
+        // or `VICTORY_RAW_VIEWS=0` opts out).
         let portable_twins = !uncapped
             && raw_twins()
-            && std::env::var_os("VICTORY_RAW_TWIN_TABLE").is_some_and(|v| v == "1");
+            && std::env::var_os("VICTORY_RAW_TWIN_TABLE").is_none_or(|v| v != "0");
         if direct_twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         } else if portable_twins {
@@ -1688,14 +1826,17 @@ pub(crate) fn probe_view_limit() {
 /// afresh (constant buffers copied per draw).
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// Dynamic slots in portable twin-table mode on capped heaps (`1,000,000`
-/// views): `229,376` dynamic ring slots (freed immediately on submission
-/// completion via `list.tables_done()`) alongside `32,768` dedicated raw-twin
-/// pool slots (`CbvOnly` and `SelfRawSrv` use zero pool slots) and `737,852`
-/// direct title slots (covering the full ~720,000 open-world GTA VI range).
-const DYNAMIC_PORTABLE_TWIN: u32 = 224 << 10;
-/// Dedicated raw-twin pool slots in portable twin-table mode (`SelfRawSrv` and
-/// `CbvOnly` paths share slots cleanly; freed slots recycle on GPU completion).
-const TWIN_POOL_PORTABLE: u32 = 1 << 15;
+/// views): `163,840` dynamic ring slots (freed on submission completion via
+/// `list.tables_done()`) alongside `98,304` ref-counted interned raw-twin pool
+/// slots (`65,536` distinct single slots + `16,384` distinct contiguous
+/// `[uav, srv]` pairs) and `737,852` direct title slots (covering GTA VI's
+/// full title-heap range).
+const DYNAMIC_PORTABLE_TWIN: u32 = 160 << 10;
+/// Dedicated raw-twin pool slots in portable twin-table mode (`96 Ki`).
+const TWIN_POOL_PORTABLE: u32 = 96 << 10;
+/// Contiguous 2-slot pairs reserved at the top of `TWIN_POOL_PORTABLE` for
+/// `TwinUav` (`[raw_uav, raw_srv]`): `16,384` distinct pairs = `32,768` slots.
+const TWIN_PAIR_SLOTS_PORTABLE: u32 = 32 << 10;
 
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room.
@@ -1759,6 +1900,11 @@ impl HostHeap {
         let twin_end = if twin_table != 0 { twin_table - 3 } else { 0 };
         let twin_base = if twin_table != 0 {
             twin_end.saturating_sub(TWIN_POOL_PORTABLE)
+        } else {
+            0
+        };
+        let twin_pair_base = if twin_table != 0 {
+            twin_end.saturating_sub(TWIN_PAIR_SLOTS_PORTABLE)
         } else {
             0
         };
@@ -1877,7 +2023,7 @@ impl HostHeap {
             slot_twin: (0..if twin_table == 0 { 0 } else { count + extra })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
-            twin_pool: Mutex::new(TwinPool::new(twin_base, twin_end)),
+            twin_pool: Mutex::new(TwinPool::new(twin_base, twin_pair_base, twin_end)),
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2170,27 +2316,35 @@ impl HostHeap {
         }
     }
 
-    /// Ensures heap slot `index` owns a dedicated slot in `twin_pool`, reusing
-    /// its existing pool slot if one is already assigned.
-    fn ensure_twin_slot(&self, index: u32) -> Option<u32> {
-        let cell = self.slot_twin.get(index as usize)?;
-        let existing = cell.load(std::sync::atomic::Ordering::Acquire);
-        if existing != 0 {
-            return Some(existing);
+    /// Acquires (or reuses by interned `key`) a twin-pool slot for heap slot
+    /// `index`, copying descriptor(s) under the pool lock on a cache miss so no
+    /// concurrent thread can observe an uninitialized slot, then publishes
+    /// `slot | flags` into `SLOT_TWINS[index]`.
+    fn assign_twin(&self, index: u32, key: TwinKey, flags: u32, copy_into: impl FnOnce(u32)) {
+        let Some(cell) = self.slot_twin.get(index as usize) else {
+            self.set_twin_entry(index, self.twin_table - 1);
+            return;
+        };
+        let mut pool = self.twin_pool.lock().unwrap_or_else(|e| e.into_inner());
+        let old = cell.load(std::sync::atomic::Ordering::Acquire);
+        if old != 0 && pool.key_of(old) == Some(key) {
+            pool.hits += 1;
+            self.set_twin_entry(index, old | flags);
+            return;
         }
-        let fresh = self.twin_pool.lock().unwrap_or_else(|e| e.into_inner()).alloc()?;
-        match cell.compare_exchange(
-            0,
-            fresh,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        ) {
-            Ok(_) => Some(fresh),
-            Err(won) => {
-                self.twin_pool.lock().unwrap_or_else(|e| e.into_inner()).release(fresh, true);
-                Some(won)
-            }
+        let Some((slot, needs_copy)) = pool.acquire(key) else {
+            drop(pool);
+            self.set_twin_entry(index, self.twin_table - 1);
+            return;
+        };
+        if needs_copy {
+            copy_into(slot);
         }
+        let prev = cell.swap(slot, std::sync::atomic::Ordering::AcqRel);
+        if prev != 0 {
+            pool.release_slot(prev, false);
+        }
+        self.set_twin_entry(index, slot | flags);
     }
 
     /// Releases any dedicated twin-pool slot owned by heap slot `index` and
@@ -2206,9 +2360,28 @@ impl HostHeap {
                 self.twin_pool
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .release(old, immediate);
+                    .release_slot(old, immediate);
             }
         }
+    }
+
+    /// Current portable twin-pool occupancy and interning statistics:
+    /// `(live_singles, peak_singles, cap_singles, live_pairs, peak_pairs, cap_pairs, hits, misses)`.
+    pub(crate) fn twin_pool_stats(&self) -> Option<(u32, u32, u32, u32, u32, u32, u64, u64)> {
+        if self.twin_table == 0 {
+            return None;
+        }
+        let pool = self.twin_pool.lock().unwrap_or_else(|e| e.into_inner());
+        Some((
+            pool.live_singles,
+            pool.peak_singles,
+            pool.pair_base.saturating_sub(pool.base),
+            pool.live_pairs,
+            pool.peak_pairs,
+            pool.end.saturating_sub(pool.pair_base) / 2,
+            pool.hits,
+            pool.misses,
+        ))
     }
 
     /// The table's buffer, for a list to hold.
@@ -3223,7 +3396,7 @@ impl HostHeap {
             if !freed.is_empty() {
                 let mut pool = self.twin_pool.lock().unwrap_or_else(|e| e.into_inner());
                 for old in freed {
-                    pool.release(old, true);
+                    pool.release_slot(old, true);
                 }
             }
         } else {
@@ -3245,7 +3418,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let made = make_twinned(view, self.at(index), self.twin(index));
+        let made = make_twinned(view, self.at(index), self.twin(index), self.twin_srv(index));
         let (kept, kind) = match made {
             Some((kept, kind)) => (Some(kept), kind),
             None => (None, TwinKind::None),
@@ -3284,12 +3457,17 @@ impl HostHeap {
             let want_twin = direct_twins || portable_twins;
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
+                let at = 3 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                if at + 2 >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
                 }
-                let (kept, twin) = make_twinned(&view, views.slot(at), want_twin.then(|| views.slot(at + 1)))?;
+                let (kept, twin) = make_twinned(
+                    &view,
+                    views.slot(at),
+                    want_twin.then(|| views.slot(at + 1)),
+                    portable_twins.then(|| views.slot(at + 2)),
+                )?;
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3305,7 +3483,7 @@ impl HostHeap {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else if portable_twins {
-                self.publish_listed_twin(index, made.twin, views.slot(made.at + 1));
+                self.publish_listed_twin(index, made.twin, views.slot(made.at + 1), views.slot(made.at + 2));
             } else {
                 self.clear_twin(index);
             }
@@ -3318,7 +3496,13 @@ impl HostHeap {
 
     /// Publishes a cached twin descriptor from `ListViews` into `twin_pool`
     /// and updates the portable twin table for heap slot `index`.
-    fn publish_listed_twin(&self, index: u32, kind: TwinKind, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    fn publish_listed_twin(
+        &self,
+        index: u32,
+        kind: TwinKind,
+        from: D3D12_CPU_DESCRIPTOR_HANDLE,
+        from_srv: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
         use victory_shader::emit::{TWIN_BIAS_MASK, TWIN_BIAS_SHIFT, TWIN_IS_CBV, TWIN_IS_UAV, TWIN_SELF_UAV};
         match kind {
             TwinKind::None => self.release_twin_slot(index, false),
@@ -3330,20 +3514,22 @@ impl HostHeap {
                 self.release_twin_slot(index, false);
                 self.set_twin_entry(index, TWIN_IS_CBV | (self.twin_table - 1));
             }
-            TwinKind::SelfRawUav | TwinKind::TwinSrv(_) | TwinKind::TwinUav(_) | TwinKind::Cbv => {
-                let Some(pool_slot) = self.ensure_twin_slot(index) else {
-                    self.set_twin_entry(index, self.twin_table - 1);
-                    return;
-                };
-                self.copy_from(pool_slot, from);
-                let flags = match kind {
-                    TwinKind::SelfRawUav => TWIN_SELF_UAV,
-                    TwinKind::TwinSrv(bias) => (u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT,
-                    TwinKind::TwinUav(bias) => TWIN_IS_UAV | ((u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT),
-                    TwinKind::Cbv => TWIN_IS_CBV,
-                    _ => 0,
-                };
-                self.set_twin_entry(index, pool_slot | flags);
+            TwinKind::TwinUav(bias, key) => {
+                let flags = TWIN_IS_UAV | ((u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT);
+                self.assign_twin(index, key, flags, |pair_slot| {
+                    self.copy_from(pair_slot, from);
+                    self.copy_from(pair_slot + 1, from_srv);
+                });
+            }
+            TwinKind::SelfRawUav(key) => {
+                self.assign_twin(index, key, TWIN_SELF_UAV, |pool_slot| self.copy_from(pool_slot, from));
+            }
+            TwinKind::TwinSrv(bias, key) => {
+                let flags = (u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT;
+                self.assign_twin(index, key, flags, |pool_slot| self.copy_from(pool_slot, from));
+            }
+            TwinKind::Cbv(key) => {
+                self.assign_twin(index, key, TWIN_IS_CBV, |pool_slot| self.copy_from(pool_slot, from));
             }
         }
     }
@@ -3385,6 +3571,15 @@ impl HostHeap {
         None
     }
 
+    /// Where the paired raw SRV twin of a `TwinUav` slot is staged (portable
+    /// twin-table mode only).
+    fn twin_srv(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        if self.twin_table != 0 && !self.sampler && index < self.count + self.dynamic {
+            return staged(false, 2);
+        }
+        None
+    }
+
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
     /// or is a null view if it was not.
     fn twin_made(&self, index: u32, kind: TwinKind) {
@@ -3398,29 +3593,34 @@ impl HostHeap {
             return;
         }
         if self.twin_table != 0 && !self.sampler && index < self.count + self.dynamic {
-            if kind == TwinKind::SelfRawSrv {
-                self.release_twin_slot(index, false);
-                self.set_twin_entry(index, index);
-                return;
+            match kind {
+                TwinKind::None => self.release_twin_slot(index, false),
+                TwinKind::SelfRawSrv => {
+                    self.release_twin_slot(index, false);
+                    self.set_twin_entry(index, index);
+                }
+                TwinKind::CbvOnly => {
+                    self.release_twin_slot(index, false);
+                    self.set_twin_entry(index, TWIN_IS_CBV | (self.twin_table - 1));
+                }
+                TwinKind::TwinUav(bias, key) => {
+                    let flags = TWIN_IS_UAV | ((u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT);
+                    self.assign_twin(index, key, flags, |pair_slot| {
+                        self.copy_to(pair_slot, 1);
+                        self.copy_to(pair_slot + 1, 2);
+                    });
+                }
+                TwinKind::SelfRawUav(key) => {
+                    self.assign_twin(index, key, TWIN_SELF_UAV, |pool_slot| self.copy_to(pool_slot, 1));
+                }
+                TwinKind::TwinSrv(bias, key) => {
+                    let flags = (u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT;
+                    self.assign_twin(index, key, flags, |pool_slot| self.copy_to(pool_slot, 1));
+                }
+                TwinKind::Cbv(key) => {
+                    self.assign_twin(index, key, TWIN_IS_CBV, |pool_slot| self.copy_to(pool_slot, 1));
+                }
             }
-            if kind == TwinKind::CbvOnly {
-                self.release_twin_slot(index, false);
-                self.set_twin_entry(index, TWIN_IS_CBV | (self.twin_table - 1));
-                return;
-            }
-            let Some(pool_slot) = self.ensure_twin_slot(index) else {
-                self.set_twin_entry(index, self.twin_table - 1);
-                return;
-            };
-            self.copy_to(pool_slot, 1);
-            let flags = match kind {
-                TwinKind::SelfRawUav => TWIN_SELF_UAV,
-                TwinKind::TwinSrv(bias) => (u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT,
-                TwinKind::TwinUav(bias) => TWIN_IS_UAV | ((u32::from(bias) & TWIN_BIAS_MASK) << TWIN_BIAS_SHIFT),
-                TwinKind::Cbv => TWIN_IS_CBV,
-                _ => 0,
-            };
-            self.set_twin_entry(index, pool_slot | flags);
         }
     }
 
@@ -3669,9 +3869,10 @@ impl HostHeap {
         }
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
+        let twin_kind = if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
             let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let dwords = desc.SizeInBytes / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3679,7 +3880,7 @@ impl HostHeap {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        NumElements: dwords,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -3687,8 +3888,11 @@ impl HostHeap {
             };
             // SAFETY: as above, and a slot of our heaps.
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
-        }
-        self.twin_made(index, if twin.is_some() { TwinKind::Cbv } else { TwinKind::None });
+            TwinKind::Cbv(TwinKey { gpu, dwords, pair: false })
+        } else {
+            TwinKind::None
+        };
+        self.twin_made(index, twin_kind);
         self.set_addr_entry(index, 0);
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
@@ -3913,7 +4117,7 @@ impl HostHeap {
             let (kept, kind) = if later {
                 (None, TwinKind::None)
             } else {
-                match make_twinned(&view, self.at(index), self.twin(index)) {
+                match make_twinned(&view, self.at(index), self.twin(index), self.twin_srv(index)) {
                     Some((kept, kind)) => (Some(kept), kind),
                     None => (None, TwinKind::None),
                 }
@@ -4056,7 +4260,7 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                 unsafe {
                     host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
-                        NumDescriptors: 2 * THREADS,
+                        NumDescriptors: 3 * THREADS,
                         ..Default::default()
                     })
                 }
@@ -4079,7 +4283,7 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     let place = PLACE.try_with(|p| p.0).ok().flatten()?;
     let kind = usize::from(sampler);
     Some(D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: stage.starts[kind] + (2 * place + which) as usize * stage.steps[kind],
+        ptr: stage.starts[kind] + (3 * place + which) as usize * stage.steps[kind],
     })
 }
 
@@ -4484,14 +4688,15 @@ fn buffer_srv(
                         .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                     shadow.buffer.GetGPUVirtualAddress() + first * 4
                 };
+                let key = TwinKey { gpu: start, dwords: count, pair: false };
                 if by == 0 {
-                    twin_kind = TwinKind::TwinSrv(0);
+                    twin_kind = TwinKind::TwinSrv(0, key);
                 } else if portable && by < 16 && by.is_multiple_of(4) {
-                    twin_kind = TwinKind::TwinSrv(by as u8);
+                    twin_kind = TwinKind::TwinSrv(by as u8, key);
                 } else if staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
                     && move_raw(twin, start, count.saturating_mul(4), by)
                 {
-                    twin_kind = TwinKind::TwinSrv(0);
+                    twin_kind = TwinKind::TwinSrv(0, key);
                 } else {
                     TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     null_buffer_view(twin);
@@ -4515,6 +4720,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    twin_srv: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<(Kept, TwinKind)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
@@ -4622,11 +4828,14 @@ fn buffer_uav(
                     },
                 };
                 // SAFETY: a live buffer and a slot of our heap.
-                unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&srv), twin) };
+                let start = unsafe {
+                    host.device.CreateShaderResourceView(&shadow.buffer, Some(&srv), twin);
+                    shadow.buffer.GetGPUVirtualAddress() + first * 4
+                };
+                twin_kind = TwinKind::SelfRawUav(TwinKey { gpu: start, dwords: count, pair: false });
             } else {
                 null_buffer_view(twin);
             }
-            twin_kind = TwinKind::SelfRawUav;
         } else if let Some((first, count, by)) = window {
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
@@ -4642,20 +4851,44 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
+            if let Some(srv_at) = twin_srv {
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: count,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&srv), srv_at) };
+            }
+            let key = TwinKey { gpu: start, dwords: count, pair: true };
             if by == 0 {
-                twin_kind = TwinKind::TwinUav(0);
+                twin_kind = TwinKind::TwinUav(0, key);
             } else if portable && by < 16 && by.is_multiple_of(4) {
-                twin_kind = TwinKind::TwinUav(by as u8);
+                twin_kind = TwinKind::TwinUav(by as u8, key);
             } else if staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
                 && move_raw(twin, start, count.saturating_mul(4), by)
             {
-                twin_kind = TwinKind::TwinUav(0);
+                twin_kind = TwinKind::TwinUav(0, key);
             } else {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
+                if let Some(srv_at) = twin_srv {
+                    null_buffer_view(srv_at);
+                }
             }
         } else {
             null_buffer_view(twin);
+            if let Some(srv_at) = twin_srv {
+                null_buffer_view(srv_at);
+            }
         }
     }
     Some((Some(shadow.buffer.clone()), twin_kind))
@@ -4669,6 +4902,33 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// Whether the host stores to typed unordered views of `format` (#2462).
+fn typed_store(format: u32) -> bool {
+    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        return ok;
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    let ok = host().is_some_and(|h| {
+        // SAFETY: a plain query into a struct of its size.
+        unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+    });
+    known.push((format, ok));
+    ok
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -4702,6 +4962,13 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    // A typed unordered view in a format the host cannot store to
+    // (`B5G5R5A1_UNORM` on NVIDIA) removes the device when made (#2462).
+    let typed = if view == 0 || !typeless { own } else { view };
+    if unordered && !(view == 0 && typeless) && !typed_store(typed) {
+        once!(view = typed, own, "an unordered view in a format the host cannot store");
+        return false;
+    }
     if view == 0 {
         return !typeless;
     }
@@ -4804,16 +5071,18 @@ fn constant_bytes(size: u32) -> u32 {
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None).map(|(kept, _)| kept)
+    make_twinned(view, at, None, None).map(|(kept, _)| kept)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is a raw SRV in portable twin-table
 /// mode or a CBV in uncapped direct mode; other views have none).
+/// `twin_srv`: where the paired raw SRV goes for `TwinUav` in portable mode.
 fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    twin_srv: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<(Kept, TwinKind)> {
     let host = host()?;
     let device = &host.device;
@@ -4840,18 +5109,36 @@ fn make_twinned(
             };
             let portable = victory_shader::emit::raw_twin_table() != 0;
             // SAFETY: slots of our heap; the range lies in the host copy.
-            unsafe {
+            let kind = unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin
-                    && !portable
-                {
-                    device.CreateConstantBufferView(Some(&desc), twin);
+                if let Some(twin) = twin {
+                    if portable && bytes > 0 {
+                        let first = (gpu - shadow.buffer.GetGPUVirtualAddress()) / 4;
+                        let dwords = bytes / 4;
+                        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: first,
+                                    NumElements: dwords,
+                                    StructureByteStride: 0,
+                                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                },
+                            },
+                        };
+                        device.CreateShaderResourceView(&shadow.buffer, Some(&raw), twin);
+                        TwinKind::Cbv(TwinKey { gpu, dwords, pair: false })
+                    } else if portable {
+                        TwinKind::CbvOnly
+                    } else {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                        TwinKind::Cbv(TwinKey { gpu, dwords: bytes / 4, pair: false })
+                    }
+                } else {
+                    TwinKind::None
                 }
-            }
-            let kind = if twin.is_some() {
-                if portable { TwinKind::CbvOnly } else { TwinKind::Cbv }
-            } else {
-                TwinKind::None
             };
             Some((Some(shadow.buffer.clone()), kind))
         }
@@ -4940,7 +5227,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, twin_srv)
                     }
                     _ => None,
                 };
@@ -5002,14 +5289,14 @@ fn make_twinned(
             Some((None, TwinKind::None))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, TwinKind::None))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make_twinned(&view, at, None);
+                return make_twinned(&view, at, None, None);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5047,7 +5334,7 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, twin_srv)
             } else {
                 buffer_srv(address, len, srv_desc(words), at, twin)
             }
@@ -5855,14 +6142,39 @@ mod tests {
     /// sets up the twin table on capped (NVIDIA) heaps with `raw_twin_table`.
     #[test]
     fn portable_twin_pool_allocates_and_recycles() {
-        let mut pool = TwinPool::new(100, 103);
+        let mut pool = TwinPool::new(100, 103, 107);
         assert_eq!(pool.alloc(), Some(100));
         assert_eq!(pool.alloc(), Some(101));
         assert_eq!(pool.alloc(), Some(102));
         assert_eq!(pool.alloc(), None);
-        pool.release(101, true);
+        pool.release_raw(101, true);
         assert_eq!(pool.alloc(), Some(101));
         assert_eq!(pool.alloc(), None);
+        assert_eq!(pool.alloc_pair(), Some(103));
+        assert_eq!(pool.alloc_pair(), Some(105));
+        assert_eq!(pool.alloc_pair(), None);
+        pool.release_raw(103, true);
+        assert_eq!(pool.alloc_pair(), Some(103));
+        assert_eq!(pool.alloc_pair(), None);
+
+        // Interning shares one pool slot/pair across duplicate views and recycles on refcount 0.
+        let mut intern_pool = TwinPool::new(200, 204, 208);
+        let k_srv = TwinKey { gpu: 0x1000, dwords: 64, pair: false };
+        let k_uav = TwinKey { gpu: 0x2000, dwords: 32, pair: true };
+        assert_eq!(intern_pool.acquire(k_srv), Some((200, true)));
+        assert_eq!(intern_pool.acquire(k_srv), Some((200, false)));
+        assert_eq!(intern_pool.acquire(k_uav), Some((204, true)));
+        assert_eq!(intern_pool.acquire(k_uav), Some((204, false)));
+        assert_eq!(intern_pool.live_singles, 1);
+        assert_eq!(intern_pool.live_pairs, 1);
+        intern_pool.release_slot(200, true);
+        assert_eq!(intern_pool.live_singles, 1);
+        intern_pool.release_slot(200, true);
+        assert_eq!(intern_pool.live_singles, 0);
+        intern_pool.release_slot(204, true);
+        assert_eq!(intern_pool.live_pairs, 1);
+        intern_pool.release_slot(204, true);
+        assert_eq!(intern_pool.live_pairs, 0);
 
         let Some(host) = host() else {
             return;
@@ -6564,7 +6876,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const SLOTS: u32 = 12_288;
 
     fn new() -> Option<ListViews> {
         let host = host()?;

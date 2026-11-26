@@ -524,12 +524,22 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
-        tracing::info!(
-            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
-            twins as f64 / frames,
-            moved as f64 / frames,
-            lost as f64 / frames
-        );
+        if let Some((ls, ps, cs, lp, pp, cp, hits, misses)) = with_view_heap(host::HostHeap::twin_pool_stats).flatten() {
+            tracing::info!(
+                "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null); \
+                 portable twin pool: singles {ls}/{cs} (peak {ps}), pairs {lp}/{cp} (peak {pp}), intern hits {hits} misses {misses}",
+                twins as f64 / frames,
+                moved as f64 / frames,
+                lost as f64 / frames
+            );
+        } else {
+            tracing::info!(
+                "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+                twins as f64 / frames,
+                moved as f64 / frames,
+                lost as f64 / frames
+            );
+        }
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
