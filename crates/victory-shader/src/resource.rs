@@ -46,6 +46,10 @@ pub const CODE: usize = usize::MAX;
 /// 64-bit address from the instruction's operands.
 pub const MEMORY: usize = usize::MAX - 1;
 
+/// [`Address::param`] of a hardware geometry shader's internal parameter ring
+/// passed in system SGPRs `s[8:9]` (whose GSVS ring base offset is loaded at `+0xb8`).
+pub const GS_RING: usize = usize::MAX - 2;
+
 /// The reasons an address traces to no root parameter for which the
 /// address is then taken as it stands ([`MEMORY`]).
 const RAW: [&str; 5] = [
@@ -1088,6 +1092,26 @@ impl<'a> Tracer<'a> {
         }
     }
 
+    fn is_gs_ring(&self, lo: Term, hi: Term) -> bool {
+        let Term::Value(lo_v) = lo else {
+            return false;
+        };
+        if self.inputs[lo_v.0 as usize] != Some(Reg::S(8)) {
+            return false;
+        }
+        let Term::Value(hi_v) = hi else {
+            return false;
+        };
+        if self.inputs[hi_v.0 as usize] == Some(Reg::S(9)) {
+            return true;
+        }
+        self.sop2(hi_v, &["s_and_b32"]).is_some_and(|(_, terms)| {
+            terms.iter().any(|t| {
+                matches!(*t, Term::Value(v) if self.inputs[v.0 as usize] == Some(Reg::S(9)))
+            })
+        })
+    }
+
     fn smem_address(
         &self,
         inst: &Inst,
@@ -1110,6 +1134,13 @@ impl<'a> Tracer<'a> {
             return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
+        if self.stage == HwStage::Gs && self.is_gs_ring(lo, hi) {
+            return Ok(Address {
+                param: GS_RING,
+                offset: extra.offset,
+                dynamic: extra.dynamic,
+            });
+        }
         self.address(lo, hi, extra)
     }
 

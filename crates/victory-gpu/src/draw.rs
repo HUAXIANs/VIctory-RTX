@@ -1622,6 +1622,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_ADDRS {
+                        // Ours: per-slot 64-bit console GPU virtual addresses
+                        // for shaders reading bindless buffer/BVH descriptors as data.
+                        match self.heap_addrs(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads view addresses from a view heap that is not set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -1917,6 +1934,27 @@ impl State {
         let host = heap.host()?;
         let gpu = host.twins_gpu()?;
         const ONCE: usize = usize::MAX - 0x5d;
+        if list.first_use(ONCE)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// The GPU address of the bound view heap's per-slot 64-bit title
+    /// view-address table (`SLOT_ADDRS`), keeping its backing buffer alive on
+    /// `list`.
+    fn heap_addrs(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.addrs_gpu()?;
+        const ONCE: usize = usize::MAX - 0x5c;
         if list.first_use(ONCE)
             && let Some(buffer) = host.strides_buffer()
         {

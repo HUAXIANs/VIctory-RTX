@@ -328,6 +328,69 @@ impl Module {
         }
     }
 
+    /// Evaluates a constant `i32` / `i1` expression through pure integer ops,
+    /// compares, and selects (used to resolve static ESGS/GSVS offsets in GS).
+    pub fn eval_u32(&self, v: V) -> Option<u32> {
+        self.eval_u32_depth(v, 32)
+    }
+
+    fn eval_u32_depth(&self, v: V, depth: u32) -> Option<u32> {
+        if depth == 0 {
+            return None;
+        }
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => Some(x as u32),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(op, a, b) => {
+                    let x = self.eval_u32_depth(a, depth - 1)?;
+                    let y = self.eval_u32_depth(b, depth - 1)?;
+                    Some(match op {
+                        Bin::Add => x.wrapping_add(y),
+                        Bin::Sub => x.wrapping_sub(y),
+                        Bin::Mul => x.wrapping_mul(y),
+                        Bin::UDiv => x.checked_div(y)?,
+                        Bin::SDiv => (x as i32).checked_div(y as i32)? as u32,
+                        Bin::URem => x.checked_rem(y)?,
+                        Bin::Shl => x.wrapping_shl(y & 31),
+                        Bin::LShr => x.wrapping_shr(y & 31),
+                        Bin::AShr => ((x as i32).wrapping_shr(y & 31)) as u32,
+                        Bin::And => x & y,
+                        Bin::Or => x | y,
+                        Bin::Xor => x ^ y,
+                    })
+                }
+                Op::Cmp(p, a, b) => {
+                    let x = self.eval_u32_depth(a, depth - 1)?;
+                    let y = self.eval_u32_depth(b, depth - 1)?;
+                    let r = match p {
+                        pred::EQ => x == y,
+                        pred::NE => x != y,
+                        pred::IUGT => x > y,
+                        pred::IUGE => x >= y,
+                        pred::IULT => x < y,
+                        pred::IULE => x <= y,
+                        pred::SGT => (x as i32) > (y as i32),
+                        pred::SGE => (x as i32) >= (y as i32),
+                        pred::SLT => (x as i32) < (y as i32),
+                        pred::SLE => (x as i32) <= (y as i32),
+                        _ => return None,
+                    };
+                    Some(u32::from(r))
+                }
+                Op::Select(c, t, f) => {
+                    let cond = self.eval_u32_depth(c, depth - 1)?;
+                    self.eval_u32_depth(if cond & 1 != 0 { t } else { f }, depth - 1)
+                }
+                Op::Cast(Cast::ZExt | Cast::Trunc, a) => self.eval_u32_depth(a, depth - 1),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

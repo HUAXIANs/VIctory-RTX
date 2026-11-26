@@ -121,10 +121,11 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TWINS, TWIN_BIAS_MASK, TWIN_BIAS_SHIFT, TWIN_IS_CBV, TWIN_IS_UAV, TWIN_SELF_UAV,
-    TWIN_SLOT_MASK, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X,
-    USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, raw_twin_table, raw_views,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRS,
+    SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TWINS, TWIN_BIAS_MASK,
+    TWIN_BIAS_SHIFT, TWIN_IS_CBV, TWIN_IS_UAV, TWIN_SELF_UAV, TWIN_SLOT_MASK, USER_DATA_SPACE,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, raw_twin_table, raw_views,
     set_raw_twin_table, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -415,12 +416,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, geometry, pixel, compute or mesh program",
         })?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -632,12 +633,13 @@ pub fn emit(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a lane mask holding lanes outside EXEC read as data in a native
+    // wave32/wave64 compute program: right once the wave takes that skip together ([`widen`];
+    // the lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
+                && (what == lower::LANE_MASK || what == lower::MASK_ELSEWHERE)
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
@@ -745,12 +747,10 @@ fn emit_program(
         }
     };
     let pixel = native.stage == HwStage::Ps;
+    let geometry = native.stage == HwStage::Gs;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
-    // Interpolation as DXC declares it by default; pixel inputs that are
-    // read get the mode their barycentrics say.
-    let interpolated = if pixel { &mut inputs } else { &mut outputs };
-    for e in interpolated {
+    let default_interp = |e: &mut container::SigElement| {
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
             // Constant, as DXC declares it (the AMD compiler crashed on a
@@ -762,14 +762,32 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         };
+    };
+    // Interpolation as DXC declares it by default; pixel inputs that are
+    // read get the mode their barycentrics say. Geometry stages carry modes on
+    // both inputs (from VS) and outputs (to PS).
+    if pixel || geometry {
+        for e in &mut inputs {
+            default_interp(e);
+        }
     }
-    // (DexNom/VIctory 5f4c3df4; also applies to mesh shader vertex outputs,
-    // PSVShaderKind::Mesh == 13, where float outputs packed with integers or
-    // marked `nointerpolation` carry explicit interpolation modes in PSV0.)
-    if matches!(native.stage, HwStage::Vs | HwStage::Ms)
+    if !pixel {
+        for e in &mut outputs {
+            default_interp(e);
+        }
+    }
+    // (DexNom/VIctory 5f4c3df4; applies to VS/MS outputs, PS inputs, and GS
+    // inputs/outputs alike: floats packed beside integers or `SV_IsFrontFace`
+    // carry explicit `nointerpolation` modes in PSV0 even when unread.)
+    if matches!(native.stage, HwStage::Vs | HwStage::Ms | HwStage::Ps | HwStage::Gs)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+        if pixel || geometry {
+            signature_interpolation(psv.data, native.stage, true, &mut inputs)?;
+        }
+        if !pixel {
+            signature_interpolation(psv.data, native.stage, false, &mut outputs)?;
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -803,17 +821,41 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
-    })?;
+    let gs_max_vertices = if geometry {
+        let psv = c.part(FourCC::PSV0).map(|p| p.data);
+        let Some(d) = psv.filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 32)) else {
+            return Err(ShaderError::Malformed("geometry shader lacks PSV0"));
+        };
+        let in_prim = crate::dxbc::u32_at(d, 4)?;
+        let out_topo = crate::dxbc::u32_at(d, 8)?;
+        if in_prim != 3 || out_topo != 5 {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "a geometry shader whose input is not triangles or output is not triangle strips",
+            });
+        }
+        let max_v = u32::from(u16::from_le_bytes([
+            *d.get(4 + 26).ok_or(ShaderError::Malformed("truncated PSV0"))?,
+            *d.get(4 + 27).ok_or(ShaderError::Malformed("truncated PSV0"))?,
+        ]));
+        max_v.max(1)
+    } else {
+        0
+    };
+    let l = lower::lower_stage(
+        &lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        },
+        gs_max_vertices,
+    )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -840,15 +882,18 @@ fn emit_program(
     Ok((shader, wave_size))
 }
 
-/// The title's vertex output interpolation lives in PSV0. A float packed
-/// beside an integer can be explicitly constant, as can a float on its own.
-/// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+/// The title's signature interpolation modes live in PSV0 (vertex/mesh
+/// outputs and pixel inputs). A float packed beside an integer or
+/// `SV_IsFrontFace` can be explicitly constant, as can a float on its own.
+/// `ISG1`/`OSG1` supply the physical rows and columns used to match both tables.
+fn signature_interpolation(
     mut data: &[u8],
-    outputs: &mut [container::SigElement],
+    stage: HwStage,
+    for_inputs: bool,
+    sig_elements: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated vertex pipeline validation data");
+        ShaderError::Malformed("truncated pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -860,10 +905,21 @@ fn vertex_output_interpolation(
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
-    // these stage and signature count fields (1 = Vertex, 13 = Mesh).
-    if info.len() < 36 || !matches!(info[24], 1 | 13) || info[29] == 0 {
+    // these stage and signature count fields (0 = Pixel, 1 = Vertex, 2 = Geometry, 13 = Mesh).
+    if info.len() < 36 {
         return Ok(());
     }
+    let (skip, take_count) = match (stage, for_inputs) {
+        (HwStage::Ps, true) if info[24] == 0 && info[28] != 0 => (0usize, usize::from(info[28])),
+        (HwStage::Gs, true) if info[24] == 2 && info[28] != 0 => (0usize, usize::from(info[28])),
+        (HwStage::Gs, false) if info[24] == 2 && info[29] != 0 => {
+            (usize::from(info[28]), usize::from(info[29]))
+        }
+        (HwStage::Vs | HwStage::Ms, false) if matches!(info[24], 1 | 13) && info[29] != 0 => {
+            (usize::from(info[28]), usize::from(info[29]))
+        }
+        _ => return Ok(()),
+    };
     let resources = size(&mut data)?;
     if resources != 0 {
         let stride = size(&mut data)?;
@@ -879,23 +935,23 @@ fn vertex_output_interpolation(
     }
     let count = usize::from(info[28]) + usize::from(info[29]);
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    for record in elements.chunks_exact(stride).skip(skip).take(take_count) {
         let packed = record[10];
-        if packed & 0x40 == 0 {
+        if packed & 0x40 == 0 || record[13] == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for el in sig_elements.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
                 && e.kind == record[11]
         }) {
-            output.interp = record[13];
+            el.interp = record[13];
         }
     }
     Ok(())

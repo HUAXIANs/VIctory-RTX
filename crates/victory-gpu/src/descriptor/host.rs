@@ -1727,31 +1727,43 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let twin_entries = if twin_table != 0 { u64::from(twin_table) + 1 } else { 0 };
-                let bytes = (u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) + twin_entries) * 4;
+                let twin_entries = if twin_table != 0 {
+                    (u64::from(twin_table) + 1).next_multiple_of(2)
+                } else {
+                    0
+                };
+                let addr_entries = if twin_table != 0 {
+                    u64::from(twin_table) + 1
+                } else {
+                    u64::from(victory_shader::emit::SLOT_STRIDES_COUNT)
+                };
+                let bytes = (u64::from(victory_shader::emit::SLOT_STRIDES_COUNT)
+                    + twin_entries
+                    + addr_entries * 2)
+                    * 4;
                 let (upload, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let upload_gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
-                    if twin_entries > 0 {
+                    if twin_table != 0 {
                         let null_srv = twin_table - 1;
                         let map = data
                             .cast::<u32>()
                             .add(victory_shader::emit::SLOT_STRIDES_COUNT as usize);
-                        for i in 0..twin_entries as usize {
+                        for i in 0..=twin_table as usize {
                             map.add(i).write(null_srv);
                         }
                     }
                     upload.GetGPUVirtualAddress()
                 };
-                crate::host::name(&upload, || "element strides and twin map staging".to_owned());
+                crate::host::name(&upload, || "element strides, twin map, and view addresses staging".to_owned());
                 let vram = (twin_table != 0 && StridesTable::vram_enabled())
                     .then(|| host.default_buffer(bytes))
                     .flatten()
                     .map(|buf| {
                         // SAFETY: a live buffer.
                         let gpu = unsafe { buf.GetGPUVirtualAddress() };
-                        crate::host::name(&buf, || "element strides and twin map in card memory".to_owned());
+                        crate::host::name(&buf, || "element strides, twin map, and view addresses in card memory".to_owned());
                         (buf, gpu)
                     });
                 let pages = (bytes as usize).div_ceil(1 << StridesTable::PAGE_SHIFT);
@@ -2017,6 +2029,44 @@ impl HostHeap {
                 .as_ref()
                 .map(|s| s.gpu() + u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4)
         })?
+    }
+
+    fn addrs_dword_offset(&self) -> usize {
+        let twins = if self.twin_table != 0 {
+            (self.twin_table as usize + 1).next_multiple_of(2)
+        } else {
+            0
+        };
+        victory_shader::emit::SLOT_STRIDES_COUNT as usize + twins
+    }
+
+    fn addrs_limit(&self) -> u32 {
+        if self.twin_table != 0 {
+            self.twin_table + 1
+        } else {
+            victory_shader::emit::SLOT_STRIDES_COUNT
+        }
+    }
+
+    /// The GPU address of the per-slot 64-bit title view-address table
+    /// (`SLOT_ADDRS`), located right after `SLOT_TWINS` in the same table.
+    pub(crate) fn addrs_gpu(&self) -> Option<u64> {
+        self.strides
+            .as_ref()
+            .map(|s| s.gpu() + self.addrs_dword_offset() as u64 * 4)
+    }
+
+    /// Writes the 64-bit console GPU virtual address for heap slot `index`
+    /// into `SLOT_ADDRS`.
+    fn set_addr_entry(&self, index: u32, addr: u64) {
+        if index >= self.addrs_limit() {
+            return;
+        }
+        if let Some(strides) = &self.strides {
+            let base = self.addrs_dword_offset() + (index as usize) * 2;
+            strides.write_dword(base, addr as u32);
+            strides.write_dword(base + 1, (addr >> 32) as u32);
+        }
     }
 
     /// Copies any dirty 4 KiB pages of `strides` from CPU upload staging into
@@ -2669,6 +2719,7 @@ impl HostHeap {
         }
         self.put(index);
         self.clear_twin(index);
+        self.set_addr_entry(index, 0);
         self.keep(index, None);
     }
 
@@ -2871,6 +2922,7 @@ impl HostHeap {
         {
             strides.write_dword(index as usize, stride.unwrap_or(0) | kind);
         }
+        self.set_addr_entry(index, view.and_then(view_address).unwrap_or(0));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -2898,6 +2950,7 @@ impl HostHeap {
             for offset in at..end {
                 let slot = self.count + offset;
                 self.set_twin_entry(slot, null_srv);
+                self.set_addr_entry(slot, 0);
                 if let Some(cell) = self.slot_twin.get(slot as usize) {
                     let old = cell.swap(0, std::sync::atomic::Ordering::AcqRel);
                     if old != 0 {
@@ -2910,6 +2963,11 @@ impl HostHeap {
                 for old in freed {
                     pool.release(old, true);
                 }
+            }
+        } else {
+            let end = (at + n).min(self.dynamic);
+            for offset in at..end {
+                self.set_addr_entry(self.count + offset, 0);
             }
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
@@ -2935,6 +2993,7 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kind);
+        self.set_addr_entry(index, view_address(view).unwrap_or(0));
         self.keep(index, kept.flatten());
     }
 
@@ -2986,6 +3045,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
+            self.set_addr_entry(index, view_address(&made.view).unwrap_or(0));
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })
@@ -3044,6 +3104,7 @@ impl HostHeap {
             self.put(index);
         }
         self.clear_twin(index);
+        self.set_addr_entry(index, 0);
         self.keep(index, None);
     }
 
@@ -3173,6 +3234,7 @@ impl HostHeap {
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
+        self.set_addr_entry(index, 0);
         self.keep(index, None);
     }
 
@@ -3236,6 +3298,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
+        self.set_addr_entry(index, 0);
         self.keep(index, None);
     }
 

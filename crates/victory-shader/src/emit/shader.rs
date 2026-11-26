@@ -35,6 +35,12 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// The root SRV `t<SLOT_ADDRS>` in [`ROOT_CBV_SPACE`] of a shader that loads a
+/// buffer or ray-tracing acceleration-structure descriptor from the dynamic
+/// view heap (`ResourceDescriptorHeap`) and reads its 64-bit console GPU
+/// virtual address as data (`shadowmask:CS_TraceShadowRays_*`): two dwords per
+/// heap slot (`lo`, `hi`, 0 when absent), indexed by clamped heap slot.
+pub const SLOT_ADDRS: u8 = 251;
 /// The root SRV `t<SLOT_TWINS>` in [`ROOT_CBV_SPACE`] of a shader translated
 /// for a host whose shader-visible view heap is capped (e.g. NVIDIA's
 /// 1,000,000-slot limit) and uses a compact indirection table for raw buffer

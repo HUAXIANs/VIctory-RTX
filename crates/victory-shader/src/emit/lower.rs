@@ -11,13 +11,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{Geometry, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
-use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
+use crate::resource::{Address, CODE, GS_RING, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
@@ -86,8 +86,13 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    lower_stage(parts, 0)
+}
+
+pub(crate) fn lower_stage(parts: &Parts, gs_max_vertices: u32) -> Result<Lowered, ShaderError> {
+    lower_counted_stage(parts, counted_in_threads(parts), gs_max_vertices)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -110,10 +115,15 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
+#[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_counted_stage(parts, counted, 0)
+}
+
+fn lower_counted_stage(parts: &Parts, counted: bool, gs_max_vertices: u32) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, gs_max_vertices).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -360,6 +370,12 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Per IR block whether every lane of the console wave runs it (for compute masks).
+    all_blocks: Option<Vec<bool>>,
+    /// Geometry shader GSVS output values staged by `(vertex_slot, row, col)`.
+    gs_out: BTreeMap<(u32, u32, u8), V>,
+    /// Geometry shader next vertex slot to emit on `MSG_GS(EMIT)`.
+    gs_emit: u32,
     /// Per-console-wave arrival-counter synchronisation (`group > 64` with divergent `st.wide`).
     spin: Option<SpinSync>,
     /// Per IR block: whether console waves in a multi-wave workgroup may diverge here.
@@ -1666,7 +1682,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, gs_max_vertices: u32) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1677,6 +1693,11 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if x.native.stage == HwStage::Gs {
+            s.geometry = Some(Geometry {
+                max_vertices: gs_max_vertices.max(1),
+            });
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -2029,6 +2050,12 @@ impl<'a> Lower<'a> {
                 }
                 _ => Default::default(),
             },
+            all_blocks: exchange
+                .as_ref()
+                .map(|e| e.2.clone())
+                .or_else(|| (x.native.stage == HwStage::Cs).then(|| all_lane_blocks(x.st)).flatten()),
+            gs_out: BTreeMap::new(),
+            gs_emit: 0,
             exchange,
             spin,
             wide_div,
@@ -2894,6 +2921,10 @@ impl<'a> Lower<'a> {
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
             Input::MergedWaveInfo => {
+                if self.s.geometry.is_some() {
+                    // Bits 15:8 carry the active GS thread count in a merged wave (64 = all active).
+                    return Val::I32(self.s.m.i32(64 << 8));
+                }
                 // shortcut: only the wave index (bits 24-27) is set; the
                 // console's other bits (lane counts) are read by no program.
                 let f = self.mesh_thread();
@@ -2902,6 +2933,10 @@ impl<'a> Lower<'a> {
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
             }
+            Input::GsVertex01 => return Val::I32(self.s.m.i32(0x1000_0000)),
+            Input::GsVertex2 => return Val::I32(self.s.m.i32(0x0000_2000)),
+            // Wave offset in the GS-VS output ring (`s2`): 0 for a single-primitive DXIL GS.
+            Input::GsWaveId => return Val::I32(self.s.m.i32(0)),
             _ => return Val::Missing("a pixel system input"),
         };
         let free = self
@@ -3377,37 +3412,92 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The title address (low dword, bits from 32 up) of the buffer view
-    /// whose descriptor the scalar load at `site` reads from the start of
-    /// a table entry, as the host tells it when it binds (`shader.rs`
-    /// `USER_VIEW_ADDRESS`); none for anything else. (The console's
-    /// descriptor holds more in the second dword, the stride from bit 16
-    /// up; code that takes the address masks those away.)
+    /// The title address (low dword, bits from 32 up) of the buffer or
+    /// ray-tracing structure view whose descriptor the scalar load at `site`
+    /// reads: from user data (`USER_VIEW_ADDRESS`) for a fixed table entry, or
+    /// from the host's per-slot address table (`SLOT_ADDRS`) when picked
+    /// dynamically from `ResourceDescriptorHeap` or a table. (The console's
+    /// descriptor holds more in the second dword, the stride from bit 16 up;
+    /// code that takes the address masks those away.)
     fn view_address(&mut self, site: Site) -> Option<(V, V)> {
-        use super::shader::USER_VIEW_ADDRESS;
+        use super::shader::{SLOT_ADDRS, SLOT_STRIDES_COUNT, USER_VIEW_ADDRESS, raw_twin_table};
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
-            return None;
+        if rp.root == RootType::Table && a.dynamic.is_none() && a.offset % 32 == 0 {
+            let dword = a.offset / 4;
+            let used = self
+                .x
+                .native
+                .used
+                .iter()
+                .filter(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords <= dword
+                })
+                .max_by_key(|u| u.table_offset_dwords)?;
+            if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
+                return None;
+            }
+            let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
+            let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
+            return Some((lo, hi));
         }
-        let dword = a.offset / 4;
-        let used = self
-            .x
-            .native
-            .used
-            .iter()
-            .filter(|u| {
-                u.root == RootType::Table
-                    && u.user_data == rp.user_data
-                    && u.table_offset_dwords <= dword
-            })
-            .max_by_key(|u| u.table_offset_dwords)?;
-        if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
-            return None;
+        if rp.root == RootType::ResourceHeap
+            || (rp.root == RootType::Table && a.dynamic.is_some())
+        {
+            let inst = &self.x.p.blocks[site.0].insts[site.1];
+            let Fields::Smem {
+                data: Some(Operand::Scalar { code, .. }),
+                ..
+            } = inst.fields
+            else {
+                return None;
+            };
+            let reads_addr = (0..2u8).any(|k| {
+                inst.write(Reg::S(code + k)).is_some_and(|v| {
+                    self.x.p.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
+                            || b.phis.iter().any(|p| p.args.contains(&v))
+                    })
+                })
+            });
+            if !reads_addr {
+                return None;
+            }
+            let slot = self.heap_index(site, 0, false).ok()?;
+            let c = self.cur;
+            let limit = raw_twin_table();
+            let max_slot = if limit != 0 {
+                limit
+            } else {
+                SLOT_STRIDES_COUNT - 1
+            };
+            let last = self.s.m.i32(max_slot);
+            let i32t = self.s.t.i32;
+            let slot = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            self.s.m.tag(slot, Tag::Clamp);
+            let three = self.s.m.i32(3);
+            let byte = self.s.m.bin(c, Bin::Shl, slot, three);
+            let h = self.s.root_srv_handle(SLOT_ADDRS);
+            let iu = self.s.m.undef(i32t);
+            let mask = self.s.m.i8(3);
+            let align = self.s.m.i32(4);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            let lo = self.s.m.extract(c, r, 0);
+            let hi = self.s.m.extract(c, r, 1);
+            return Some((self.as_int(lo), self.as_int(hi)));
         }
-        let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
-        let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
-        Some((lo, hi))
+        None
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -3832,15 +3922,32 @@ impl<'a> Lower<'a> {
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
-        // say) is the ballot of the lanes that are there: all of them, where two exchanging
-        // host waves know every lane runs that block.
+        // say) is the ballot of the lanes that are there: all of them, where either two
+        // exchanging host waves or a single console-sized host wave know every lane runs
+        // that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole_wave = !self.local
+            && (self.exchange.is_some()
+                || (self.halves.is_none()
+                    && self.mask_data == MaskData::Console
+                    && self.wave() <= host_max_wave()));
+        let all_here = made.is_none_or(|b| {
+            self.all_blocks
+                .as_ref()
+                .is_some_and(|all| all.get(b).copied().unwrap_or(false))
+        });
+        let whole = whole_wave && all_here;
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if whole_wave {
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);
+        }
+        if self.exchange.is_none()
+            && self.mask_data == MaskData::Console
+            && self.s.wave_size.is_none()
+        {
+            self.s.wave_size = Some(self.wave());
         }
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,
@@ -4388,9 +4495,9 @@ impl<'a> Lower<'a> {
             // lanes it adds only feed derivatives, and exports keep their own
             // masks. Wrong if such a section had a side effect.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
-            // With console lanes, a mask held as a number is the console's:
-            // the lane tests its own bit.
-            Atom::Opaque(v) if self.console_lanes => {
+            // With console lanes (or a single-primitive GS, which runs as lane 0),
+            // a mask held as a number is the console's: the lane tests its own bit.
+            Atom::Opaque(v) if self.console_lanes || self.s.geometry.is_some() => {
                 let hi = match self.pair_high(v) {
                     Some(h) => Some(self.get(h)?),
                     None => None,
@@ -4404,7 +4511,7 @@ impl<'a> Lower<'a> {
                 let hi = hi.map(word).transpose()?;
                 Ok(self.lane_bit(at, lo, hi))
             }
-            Atom::Constant(k) if self.console_lanes => {
+            Atom::Constant(k) if self.console_lanes || self.s.geometry.is_some() => {
                 let lo = self.s.m.i32(k as u32);
                 let hi = self.s.m.i32((k >> 32) as u32);
                 Ok(self.lane_bit(at, lo, Some(hi)))
@@ -4846,11 +4953,15 @@ impl<'a> Lower<'a> {
 
     /// This lane's bit of the mask `lo`, `hi` (wave64).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
-        self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.exchange.is_some() {
-            self.console_lane()
+        let lane = if self.s.geometry.is_some() {
+            self.s.m.i32(0)
         } else {
-            self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
+            self.s.flags |= flags::WAVE_OPS;
+            if self.exchange.is_some() {
+                self.console_lane()
+            } else {
+                self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
+            }
         };
         let (k31, k32, one, z) = (
             self.s.m.i32(31),
@@ -5236,6 +5347,9 @@ impl<'a> Lower<'a> {
     }
 
     fn lane_index(&mut self) -> V {
+        if self.s.geometry.is_some() {
+            return self.s.m.i32(0);
+        }
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
@@ -5536,6 +5650,9 @@ impl<'a> Lower<'a> {
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
+        }
+        if self.s.geometry.is_some() {
+            return self.gs_ds(inst, name, addr.as_ref(), data, dst_reg, offset, *offset0, *offset1, guard);
         }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
@@ -5932,6 +6049,9 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
+            Fields::Sopp { imm } if name == "s_sendmsg" && self.s.geometry.is_some() => {
+                self.gs_sendmsg(*imm)
+            }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
@@ -5965,6 +6085,204 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Geometry-shader ESGS input reads and GSVS output writes carried through LDS.
+    #[allow(clippy::too_many_arguments)]
+    fn gs_ds(
+        &mut self,
+        inst: &Inst,
+        name: &str,
+        addr: Option<&Operand>,
+        data: &[Operand],
+        dst_reg: Option<u8>,
+        offset: u32,
+        offset0: u8,
+        offset1: u8,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let a = self.vgprs(inst, addr.ok_or("a GS LDS address")?, 1)?[0];
+        let base = self
+            .s
+            .m
+            .eval_u32(a)
+            .ok_or("a non-constant GS LDS address")?;
+        let width = |n: &str| match n.rsplit('_').next() {
+            Some("b64") => 2u32,
+            Some("b96") => 3,
+            Some("b128") => 4,
+            _ => 1,
+        };
+        let pair = |n: &str| -> Vec<(u32, u32)> {
+            let w = width(n);
+            let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
+            vec![
+                (u32::from(offset0) * scale, w),
+                (u32::from(offset1) * scale, w),
+            ]
+        };
+        if let Some(rest) = name.strip_prefix("ds_read") {
+            let elements = if rest.starts_with('2') {
+                pair(name)
+            } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
+                vec![(offset, width(name))]
+            } else {
+                return Err("a GS LDS read of bytes or halves");
+            };
+            let reg = dst_reg.ok_or("a GS LDS read result")?;
+            let mut n = 0u8;
+            for (off, w) in elements {
+                for k in 0..w {
+                    let at = base.wrapping_add(off + 4 * k);
+                    if at >= 0x10000 || at % 4 != 0 {
+                        return Err("a GS input read outside ESGS");
+                    }
+                    let vertex = at / 0x4000;
+                    if vertex >= 3 {
+                        return Err("a GS input vertex out of range");
+                    }
+                    let dword = (at % 0x4000) / 4;
+                    let row = (dword / 4) as u8;
+                    let col = (dword % 4) as u8;
+                    let (id, rel_col) = self
+                        .find_input(row, col)
+                        .ok_or("a GS input the signature lacks")?;
+                    let x = self.load_gs_input(id, rel_col, vertex);
+                    self.write(inst, Reg::V(reg + n), x, guard);
+                    n += 1;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(rest) = name.strip_prefix("ds_write") {
+            let elements = if rest.starts_with('2') {
+                pair(name)
+            } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
+                vec![(offset, width(name))]
+            } else {
+                return Err("a GS LDS write of bytes or halves");
+            };
+            let out_vectors = self
+                .s
+                .outputs
+                .iter()
+                .filter_map(|e| e.row)
+                .map(|r| r + 1)
+                .max()
+                .unwrap_or(0);
+            let out_vertex_bytes = out_vectors * 16;
+            if out_vertex_bytes == 0 {
+                return Err("a GS with no output signature rows");
+            }
+            for (e, (off, w)) in elements.into_iter().enumerate() {
+                let vals = self.vgprs(inst, data.get(e).ok_or("a GS LDS write")?, w as u8)?;
+                for (k, x) in vals.into_iter().enumerate() {
+                    let at = base.wrapping_add(off + 4 * k as u32);
+                    if at < 0x10000 || at % 4 != 0 {
+                        return Err("a GS output write outside GSVS");
+                    }
+                    let rel = at - 0x10000;
+                    let vslot = rel / out_vertex_bytes;
+                    let voff = rel % out_vertex_bytes;
+                    let row = voff / 16;
+                    let col = ((voff / 4) % 4) as u8;
+                    self.gs_out.insert((vslot, row, col), x);
+                }
+            }
+            return Ok(());
+        }
+        Err("an unsupported GS LDS operation")
+    }
+
+    /// Loads one scalar component of input `id` at triangle vertex `vertex` for GS.
+    fn load_gs_input(&mut self, id: usize, col: u8, vertex: u32) -> V {
+        let e = &mut self.s.inputs[id];
+        e.usage |= 1 << col;
+        let int = e.comp != 9;
+        let (suffix, ty) = if int {
+            (".i32", self.s.t.i32)
+        } else {
+            (".f32", self.s.t.f32)
+        };
+        let c = self.cur;
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(col),
+            self.s.m.i32(vertex),
+        ];
+        let v = self
+            .s
+            .op(c, &format!("loadInput{suffix}"), Attr::ReadNone, ty, 4, &args);
+        if int {
+            v
+        } else {
+            self.s.m.cast(c, Cast::Bitcast, v, self.s.t.i32)
+        }
+    }
+
+    /// Geometry-shader `s_sendmsg`: `MSG_GS` (emit / cut) and `MSG_GS_DONE`.
+    fn gs_sendmsg(&mut self, imm: u16) -> Result<(), Why> {
+        const MSG_GS: u16 = 2;
+        const MSG_GS_DONE: u16 = 3;
+        match imm & 0xF {
+            MSG_GS_DONE => Ok(()),
+            MSG_GS => {
+                let op = (imm >> 4) & 3;
+                let stream = ((imm >> 8) & 3) as u8;
+                if stream != 0 {
+                    return Err("a geometry shader emitting to another stream");
+                }
+                let c = self.cur;
+                if op == 2 || op == 3 {
+                    let vslot = self.gs_emit;
+                    let n = self.s.outputs.len();
+                    for id in 0..n {
+                        let (row, col0, cols, comp) = {
+                            let e = &self.s.outputs[id];
+                            let Some(row) = e.row else { continue };
+                            (row, e.col, e.cols, e.comp)
+                        };
+                        for k in 0..cols {
+                            let Some(&raw) = self.gs_out.get(&(vslot, row, col0 + k)) else {
+                                continue;
+                            };
+                            self.s.outputs[id].usage |= 1 << k;
+                            let (suffix, val) = if comp == 9 {
+                                (".f32", self.as_float(raw))
+                            } else {
+                                (".i32", raw)
+                            };
+                            let args = [
+                                self.s.m.i32(id as u32),
+                                self.s.m.i32(0),
+                                self.s.m.i8(k),
+                                val,
+                            ];
+                            self.s.op(
+                                c,
+                                &format!("storeOutput{suffix}"),
+                                Attr::NoUnwind,
+                                self.s.t.void,
+                                5,
+                                &args,
+                            );
+                        }
+                    }
+                    let st = self.s.m.i8(stream);
+                    self.s
+                        .op(c, "emitStream", Attr::NoUnwind, self.s.t.void, 97, &[st]);
+                    self.gs_emit += 1;
+                }
+                if op == 1 || op == 3 {
+                    let st = self.s.m.i8(stream);
+                    self.s
+                        .op(c, "cutStream", Attr::NoUnwind, self.s.t.void, 98, &[st]);
+                }
+                Ok(())
+            }
+            _ => Err("a geometry shader message"),
         }
     }
 
@@ -6098,7 +6416,10 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        let gs_exec = self.s.geometry.is_some()
+            && inst.write(Reg::S(EXEC)).is_some()
+            && matches!(name, "s_bfm_b64" | "s_cselect_b64");
+        if !gs_exec && (inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo)) {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -6365,6 +6686,39 @@ impl<'a> Lower<'a> {
                         let r = self.s.m.select(c, cond, a, b);
                         self.set(v, Val::I32(r));
                     }
+                    Ok(())
+                }
+                "s_bfm_b64" => {
+                    let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                    let (z, one, k31, k32, k63, ones) = (
+                        self.s.m.i32(0),
+                        self.s.m.i32(1),
+                        self.s.m.i32(31),
+                        self.s.m.i32(32),
+                        self.s.m.i32(63),
+                        self.s.m.i32(u32::MAX),
+                    );
+                    let w = self.s.m.bin(c, Bin::And, a, k63);
+                    let off = self.s.m.bin(c, Bin::And, b, k63);
+                    let w_lo = self.s.m.bin(c, Bin::And, w, k31);
+                    let sh = self.s.m.bin(c, Bin::Shl, one, w_lo);
+                    let m_lo = self.s.m.bin(c, Bin::Sub, sh, one);
+                    let w_ge32 = self.s.m.cmp(c, pred::IUGE, w, k32);
+                    let u_lo = self.s.m.select(c, w_ge32, ones, m_lo);
+                    let u_hi = self.s.m.select(c, w_ge32, m_lo, z);
+                    let o_lo = self.s.m.bin(c, Bin::And, off, k31);
+                    let o_ge32 = self.s.m.cmp(c, pred::IUGE, off, k32);
+                    let o_zero = self.s.m.cmp(c, pred::EQ, o_lo, z);
+                    let sh_lo = self.s.m.bin(c, Bin::Shl, u_lo, o_lo);
+                    let rev = self.s.m.bin(c, Bin::Sub, k32, o_lo);
+                    let spill_raw = self.s.m.bin(c, Bin::LShr, u_lo, rev);
+                    let spill = self.s.m.select(c, o_zero, z, spill_raw);
+                    let hi_sh = self.s.m.bin(c, Bin::Shl, u_hi, o_lo);
+                    let sh_hi = self.s.m.bin(c, Bin::Or, hi_sh, spill);
+                    let r_lo = self.s.m.select(c, o_ge32, z, sh_lo);
+                    let r_hi = self.s.m.select(c, o_ge32, sh_lo, sh_hi);
+                    self.set(lo, Val::I32(r_lo));
+                    self.set(hi, Val::I32(r_hi));
                     Ok(())
                 }
                 _ => Err(name),
@@ -6711,6 +7065,15 @@ impl<'a> Lower<'a> {
         let name = inst.name();
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
+        }
+        if self.scalar.get(&site).is_some_and(|a| a.param == GS_RING) {
+            let Some(Operand::Scalar { code, .. }) = *data else {
+                return Err("a GS ring scalar load");
+            };
+            // Synthetic GSVS ring base (shifted left 8 bits to 0x10000 in GS).
+            let ring_base = self.s.m.i32(0x100);
+            self.write(inst, Reg::S(code), ring_base, None);
+            return Ok(());
         }
         if self.scalar.get(&site).is_some_and(|a| a.param == MEMORY) {
             return self.memory_smem(inst);
@@ -10794,6 +11157,10 @@ impl<'a> Lower<'a> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                if self.s.geometry.is_some() {
+                    // Single-invocation GS maps to lane 0: zero bits below lane 0 -> src1.
+                    return Ok(b);
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 if self.mask_data == MaskData::Host {
@@ -11779,11 +12146,15 @@ impl<'a> Lower<'a> {
                 }
             }
             if op == 81 {
-                // The clamped then the unclamped level of detail.
+                // The clamped then the unclamped level of detail. DXIL
+                // `calculateLOD` takes only the spatial coordinates (1D/1DArray
+                // use x, 2D/2DArray use xy, 3D/Cube use xyz); any coordinate
+                // past `spatial` (such as an array slice) must be `undef`.
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
                 let f32t = self.s.t.f32;
+                let lod_cs = [0, 1, 2].map(|k| if k < spatial { cs[k] } else { fu });
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
                     let lod = self.s.op(
@@ -11792,7 +12163,7 @@ impl<'a> Lower<'a> {
                         Attr::ReadOnly,
                         f32t,
                         81,
-                        &[h, sh, cs[0], cs[1], cs[2], clamped],
+                        &[h, sh, lod_cs[0], lod_cs[1], lod_cs[2], clamped],
                     );
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);

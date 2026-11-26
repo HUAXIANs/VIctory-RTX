@@ -68,8 +68,14 @@ pub enum Input {
     GroupInfo,
     /// Mesh: v5, the group id times the group size (read as uniform).
     MeshGroup,
-    /// Mesh: s3, the wave's index in the group in bits 24-27.
+    /// Mesh: s3, the wave's index in the group in bits 24-27 (and GS wave counts in geometry).
     MergedWaveInfo,
+    /// Geometry: v0, ES-GS LDS offsets for input vertices 0 (low 16 bits) and 1 (high 16 bits).
+    GsVertex01,
+    /// Geometry: v1, ES-GS LDS offset for input vertex 2 (low 16 bits).
+    GsVertex2,
+    /// Geometry: s2, wave offset in the GS-VS output ring.
+    GsWaveId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +307,15 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 (Reg::S(3), Input::MergedWaveInfo),
             ];
             (loaded, &[][..], &ms.outputs[..])
+        }
+        (StageIo::Gs, HwStage::Gs) => {
+            let loaded = vec![
+                (Reg::V(0), Input::GsVertex01),
+                (Reg::V(1), Input::GsVertex2),
+                (Reg::S(2), Input::GsWaveId),
+                (Reg::S(3), Input::MergedWaveInfo),
+            ];
+            (loaded, &[][..], &[][..])
         }
         _ => return Err(unsupported(0, "I/O of this stage")),
     };

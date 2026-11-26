@@ -230,7 +230,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+                HwStage::Vs | HwStage::Gs | HwStage::Ps | HwStage::Ms | HwStage::Cs
             )
         })
         .map(|p| p.used)
