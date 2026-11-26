@@ -134,6 +134,10 @@ enum TwinKind {
     /// Primary slot is a CBV; the staged twin descriptor is a raw SRV
     /// (portable twin-table mode) or a CBV (uncapped mode).
     Cbv,
+    /// Primary slot is a CBV that needs no raw SRV twin in portable twin-table
+    /// mode: `SLOT_TWINS[index]` records `TWIN_IS_CBV | null_srv` with zero
+    /// `TwinPool` allocation.
+    CbvOnly,
 }
 
 /// Pool of dedicated raw-twin descriptor slots inside a capped shader-visible
@@ -186,6 +190,110 @@ impl TwinPool {
             let at = crate::host::submissions().0 + crate::queue::queued();
             self.retired.push_back((at, slot));
         }
+    }
+}
+
+/// Host backing for the element-stride + portable raw-twin lookup table
+/// (`SLOT_STRIDES` + `SLOT_TWINS`). On capped view heaps (`twin_table != 0`),
+/// every bindless buffer load reads `SLOT_TWINS[slot]`; mirroring dirty 4 KiB
+/// pages from the CPU-mapped `upload` staging buffer into a `DEFAULT` GDDR7
+/// VRAM buffer keeps all shader lookups in local VRAM/L2 instead of crossing
+/// PCIe or suffering write-combining snoop invalidations.
+struct StridesTable {
+    upload: ID3D12Resource,
+    upload_gpu: u64,
+    data: usize,
+    bytes: u64,
+    vram: Option<(ID3D12Resource, u64)>,
+    dirty: Box<[std::sync::atomic::AtomicU64]>,
+    inited: std::sync::atomic::AtomicBool,
+}
+
+impl StridesTable {
+    const PAGE_SHIFT: usize = 12;
+
+    fn vram_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !cfg!(test)
+            && *ON.get_or_init(|| std::env::var_os("VICTORY_STRIDES_VRAM").is_none_or(|v| v != "0"))
+    }
+
+    fn write_dword(&self, dword: usize, value: u32) {
+        // SAFETY: `dword` lies inside the mapped upload buffer.
+        unsafe {
+            (self.data as *mut u32).add(dword).write_volatile(value);
+        }
+        if self.vram.is_some() {
+            let page = (dword * 4) >> Self::PAGE_SHIFT;
+            if let Some(word) = self.dirty.get(page >> 6) {
+                word.fetch_or(1u64 << (page & 63), std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn gpu(&self) -> u64 {
+        self.vram.as_ref().map_or(self.upload_gpu, |v| v.1)
+    }
+
+    fn resource(&self) -> &ID3D12Resource {
+        self.vram.as_ref().map_or(&self.upload, |v| &v.0)
+    }
+
+    fn collect_dirty_spans(dirty: &[std::sync::atomic::AtomicU64], bytes: u64) -> Vec<(u64, u64)> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (wi, word) in dirty.iter().enumerate() {
+            let mut bits = word.swap(0, std::sync::atomic::Ordering::AcqRel);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let page = wi * 64 + tz;
+                let off = (page as u64) << Self::PAGE_SHIFT;
+                if off >= bytes {
+                    break;
+                }
+                let end = (off + (1u64 << Self::PAGE_SHIFT)).min(bytes);
+                match spans.last_mut() {
+                    Some(last) if last.0 + last.1 == off => last.1 = end - last.0,
+                    _ => spans.push((off, end - off)),
+                }
+            }
+        }
+        spans
+    }
+
+    fn record_sync(&self, list: &ID3D12GraphicsCommandList) -> bool {
+        let Some((vram, _)) = &self.vram else {
+            return false;
+        };
+        let spans = Self::collect_dirty_spans(&self.dirty, self.bytes);
+        if spans.is_empty() {
+            return false;
+        }
+        let inited = self.inited.swap(true, std::sync::atomic::Ordering::AcqRel);
+        let shader_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let before = if inited { shader_read } else { D3D12_RESOURCE_STATE_COMMON };
+        let barrier = |from, to| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(vram.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: from,
+                    StateAfter: to,
+                }),
+            },
+        };
+        // SAFETY: live buffers, open command list, valid byte spans inside `self.bytes`.
+        unsafe {
+            list.ResourceBarrier(&[barrier(before, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            for (off, len) in spans {
+                list.CopyBufferRegion(vram, off, &self.upload, off, len);
+            }
+            list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, shader_read)]);
+        }
+        true
     }
 }
 
@@ -259,10 +367,9 @@ pub(crate) struct HostHeap {
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
-    /// slot, for shaders that pick a buffer by an index they compute
-    /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
+    /// slot (and portable raw-twin map when `twin_table != 0`), mirrored into
+    /// GDDR7 VRAM on capped heaps for zero-PCIe shader lookups.
+    strides: Option<StridesTable>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1501,13 +1608,14 @@ pub(crate) fn probe_view_limit() {
 /// afresh (constant buffers copied per draw).
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// Dynamic slots in portable twin-table mode on capped heaps (`1,000,000`
-/// views): keeps the full `262,144` dynamic ring (0 refused dynamic tables /
-/// 0 failed indirect prepares) alongside `65,536` dedicated raw-twin pool
-/// slots and `672,316` direct title slots.
-const DYNAMIC_PORTABLE_TWIN: u32 = DYNAMIC;
+/// views): `229,376` dynamic ring slots (freed immediately on submission
+/// completion via `list.tables_done()`) alongside `32,768` dedicated raw-twin
+/// pool slots (`CbvOnly` and `SelfRawSrv` use zero pool slots) and `737,852`
+/// direct title slots (covering the full ~720,000 open-world GTA VI range).
+const DYNAMIC_PORTABLE_TWIN: u32 = 224 << 10;
 /// Dedicated raw-twin pool slots in portable twin-table mode (`SelfRawSrv` and
-/// `Cbv`-only paths share slots cleanly; freed slots recycle on GPU completion).
-const TWIN_POOL_PORTABLE: u32 = 1 << 16;
+/// `CbvOnly` paths share slots cleanly; freed slots recycle on GPU completion).
+const TWIN_POOL_PORTABLE: u32 = 1 << 15;
 
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room.
@@ -1621,9 +1729,9 @@ impl HostHeap {
             .then(|| {
                 let twin_entries = if twin_table != 0 { u64::from(twin_table) + 1 } else { 0 };
                 let bytes = (u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) + twin_entries) * 4;
-                let (buffer, data) = host.upload_buffer(bytes)?;
+                let (upload, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
+                let upload_gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
                     if twin_entries > 0 {
                         let null_srv = twin_table - 1;
@@ -1634,10 +1742,32 @@ impl HostHeap {
                             map.add(i).write(null_srv);
                         }
                     }
-                    buffer.GetGPUVirtualAddress()
+                    upload.GetGPUVirtualAddress()
                 };
-                crate::host::name(&buffer, || "element strides and twin map by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
+                crate::host::name(&upload, || "element strides and twin map staging".to_owned());
+                let vram = (twin_table != 0 && StridesTable::vram_enabled())
+                    .then(|| host.default_buffer(bytes))
+                    .flatten()
+                    .map(|buf| {
+                        // SAFETY: a live buffer.
+                        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                        crate::host::name(&buf, || "element strides and twin map in card memory".to_owned());
+                        (buf, gpu)
+                    });
+                let pages = (bytes as usize).div_ceil(1 << StridesTable::PAGE_SHIFT);
+                let words = pages.div_ceil(64);
+                let dirty: Box<[std::sync::atomic::AtomicU64]> = (0..words)
+                    .map(|_| std::sync::atomic::AtomicU64::new(if vram.is_some() { u64::MAX } else { 0 }))
+                    .collect();
+                Some(StridesTable {
+                    upload,
+                    upload_gpu,
+                    data: data as usize,
+                    bytes,
+                    vram,
+                    dirty,
+                    inited: std::sync::atomic::AtomicBool::new(false),
+                })
             })
             .flatten();
         let h = HostHeap {
@@ -1876,18 +2006,23 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(StridesTable::gpu)
     }
 
     /// The GPU address of the portable raw-twin indirection table
-    /// (`SLOT_TWINS`), located right after the strides array in the same upload
-    /// buffer.
+    /// (`SLOT_TWINS`), located right after the strides array in the same table.
     pub(crate) fn twins_gpu(&self) -> Option<u64> {
         (self.twin_table != 0).then(|| {
             self.strides
                 .as_ref()
-                .map(|s| s.1 + u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4)
+                .map(|s| s.gpu() + u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4)
         })?
+    }
+
+    /// Copies any dirty 4 KiB pages of `strides` from CPU upload staging into
+    /// GDDR7 VRAM. Returns `true` if any copies were recorded into `list`.
+    pub(crate) fn record_strides_sync(&self, list: &ID3D12GraphicsCommandList) -> bool {
+        self.strides.as_ref().is_some_and(|s| s.record_sync(list))
     }
 
     /// Writes `entry` into the portable raw-twin map for heap slot `index`.
@@ -1895,14 +2030,11 @@ impl HostHeap {
         if self.twin_table == 0 || index > self.twin_table {
             return;
         }
-        if let Some((_, _, data)) = &self.strides {
-            // SAFETY: inside the upload buffer mapping (twin table sits right
-            // after `SLOT_STRIDES_COUNT` dwords); atomic 32-bit volatile store.
-            unsafe {
-                (*data as *mut u32)
-                    .add(victory_shader::emit::SLOT_STRIDES_COUNT as usize + index as usize)
-                    .write_volatile(entry);
-            }
+        if let Some(strides) = &self.strides {
+            strides.write_dword(
+                victory_shader::emit::SLOT_STRIDES_COUNT as usize + index as usize,
+                entry,
+            );
         }
     }
 
@@ -1949,7 +2081,7 @@ impl HostHeap {
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(StridesTable::resource)
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -2734,15 +2866,12 @@ impl HostHeap {
         }
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
-        if let Some((_, _, data)) = &self.strides
+        if let Some(strides) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
+            strides.write_dword(index as usize, stride.unwrap_or(0) | kind);
         }
-        let is_cbv = matches!(view, Some(View::Constant(..)));
-        let was = if stride.is_some() || is_cbv {
+        let was = if stride.is_some() {
             self.buffers.put(index);
             true
         } else {
@@ -2764,8 +2893,23 @@ impl HostHeap {
         };
         if self.twin_table != 0 {
             let end = (at + n).min(self.dynamic);
+            let null_srv = self.twin_table - 1;
+            let mut freed = Vec::new();
             for offset in at..end {
-                self.release_twin_slot(self.count + offset, true);
+                let slot = self.count + offset;
+                self.set_twin_entry(slot, null_srv);
+                if let Some(cell) = self.slot_twin.get(slot as usize) {
+                    let old = cell.swap(0, std::sync::atomic::Ordering::AcqRel);
+                    if old != 0 {
+                        freed.push(old);
+                    }
+                }
+            }
+            if !freed.is_empty() {
+                let mut pool = self.twin_pool.lock().unwrap_or_else(|e| e.into_inner());
+                for old in freed {
+                    pool.release(old, true);
+                }
             }
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
@@ -2857,6 +3001,10 @@ impl HostHeap {
                 self.release_twin_slot(index, false);
                 self.set_twin_entry(index, index);
             }
+            TwinKind::CbvOnly => {
+                self.release_twin_slot(index, false);
+                self.set_twin_entry(index, TWIN_IS_CBV | (self.twin_table - 1));
+            }
             TwinKind::SelfRawUav | TwinKind::TwinSrv(_) | TwinKind::TwinUav(_) | TwinKind::Cbv => {
                 let Some(pool_slot) = self.ensure_twin_slot(index) else {
                     self.set_twin_entry(index, self.twin_table - 1);
@@ -2926,6 +3074,11 @@ impl HostHeap {
             if kind == TwinKind::SelfRawSrv {
                 self.release_twin_slot(index, false);
                 self.set_twin_entry(index, index);
+                return;
+            }
+            if kind == TwinKind::CbvOnly {
+                self.release_twin_slot(index, false);
+                self.set_twin_entry(index, TWIN_IS_CBV | (self.twin_table - 1));
                 return;
             }
             let Some(pool_slot) = self.ensure_twin_slot(index) else {
@@ -3086,6 +3239,36 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Makes dynamic slot `index` a `TEXTURE2DARRAY` SRV for the ambient sky dome
+    /// so `ambient::after` can sample it without switching descriptor heaps.
+    pub(crate) fn sky_srv_at(&self, index: u32, texture: &ID3D12Resource) {
+        let Some(host) = host() else { return };
+        // SAFETY: a live texture and valid slot in our heap.
+        unsafe {
+            let d = texture.GetDesc();
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: d.Format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: u32::from(d.DepthOrArraySize).max(1),
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            host.device
+                .CreateShaderResourceView(texture, Some(&srv), self.at(index));
+        }
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, Some(texture.clone()));
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
@@ -3104,7 +3287,33 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
+    #[cfg(test)]
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_at_raw(index, buffer, gpu, size, true);
+    }
+
+    /// Re-points a previously populated dynamic CBV slot (from `card_steps`)
+    /// without allocating a raw twin pool slot if the draw declared it CBV-only.
+    pub(crate) fn constant_at_rebind(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        let had_raw = self.twin_table == 0
+            || self
+                .slot_twin
+                .get(index as usize)
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire) != 0);
+        self.constant_at_raw(index, buffer, gpu, size, had_raw);
+    }
+
+    /// Makes dynamic slot `index` a CBV, allocating a portable raw SRV twin
+    /// only when `need_raw` is true (i.e. the table slot may be read as raw
+    /// bytes rather than strictly as a `ResourceType::Cbv`).
+    pub(crate) fn constant_at_raw(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+        need_raw: bool,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -3118,6 +3327,11 @@ impl HostHeap {
                 .CreateConstantBufferView(Some(&desc), self.at(index))
         };
         self.put(index);
+        if self.twin_table != 0 && !need_raw {
+            self.twin_made(index, TwinKind::CbvOnly);
+            self.keep(index, holds.then(|| buffer.clone()));
+            return;
+        }
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
@@ -4287,32 +4501,22 @@ fn make_twinned(
                 BufferLocation: gpu,
                 SizeInBytes: bytes,
             };
+            let portable = victory_shader::emit::raw_twin_table() != 0;
             // SAFETY: slots of our heap; the range lies in the host copy.
             unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin {
-                    if victory_shader::emit::raw_twin_table() != 0 && desc.SizeInBytes > 0 {
-                        let first = (gpu - shadow.buffer.GetGPUVirtualAddress()) / 4;
-                        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT_R32_TYPELESS,
-                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV {
-                                    FirstElement: first,
-                                    NumElements: desc.SizeInBytes / 4,
-                                    StructureByteStride: 0,
-                                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                                },
-                            },
-                        };
-                        device.CreateShaderResourceView(&shadow.buffer, Some(&raw), twin);
-                    } else {
-                        device.CreateConstantBufferView(Some(&desc), twin);
-                    }
+                if let Some(twin) = twin
+                    && !portable
+                {
+                    device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some((Some(shadow.buffer.clone()), if twin.is_some() { TwinKind::Cbv } else { TwinKind::None }))
+            let kind = if twin.is_some() {
+                if portable { TwinKind::CbvOnly } else { TwinKind::Cbv }
+            } else {
+                TwinKind::None
+            };
+            Some((Some(shadow.buffer.clone()), kind))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -5336,6 +5540,13 @@ mod tests {
             assert!(heap.slot_twin[slot as usize].load(std::sync::atomic::Ordering::Acquire) != 0);
             heap.release(slot, 1);
             assert_eq!(heap.slot_twin[slot as usize].load(std::sync::atomic::Ordering::Acquire), 0);
+            // CBV-only dynamic slots must not consume any TwinPool entry.
+            let cbv_slot = heap.dynamic(1).unwrap();
+            heap.constant_at_raw(cbv_slot, &buffer, gpu, 256, false);
+            assert_eq!(heap.slot_twin[cbv_slot as usize].load(std::sync::atomic::Ordering::Acquire), 0);
+            heap.constant_at_rebind(cbv_slot, &buffer, gpu, 256);
+            assert_eq!(heap.slot_twin[cbv_slot as usize].load(std::sync::atomic::Ordering::Acquire), 0);
+            heap.release(cbv_slot, 1);
         }
         // SAFETY: plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
@@ -5873,6 +6084,18 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn strides_dirty_pages_coalesce_and_clamp() {
+        use std::sync::atomic::AtomicU64;
+        // 65 pages + 512 tail bytes across two bitmap words.
+        let bytes = 65 * 4096 + 512;
+        let dirty = [AtomicU64::new((1u64 << 0) | (1u64 << 1) | (1u64 << 63)), AtomicU64::new((1u64 << 0) | (1u64 << 1) | (1u64 << 2))];
+        let spans = StridesTable::collect_dirty_spans(&dirty, bytes);
+        assert_eq!(spans, vec![(0, 8192), (63 * 4096, 2 * 4096 + 512)]);
+        // Second drain is empty until new writes arrive.
+        assert!(StridesTable::collect_dirty_spans(&dirty, bytes).is_empty());
     }
 }
 

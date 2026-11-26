@@ -29,14 +29,14 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// pooled (with blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
 /// Bytes of a texture block on <= 14 GiB cards (e.g. 12 GB RTX 5070 Ti):
-/// 4x finer reclaim granularity so freed streaming textures return VRAM to
+/// 8x finer reclaim granularity so freed streaming textures return VRAM to
 /// WDDM instead of leaving gigabytes of dead holes inside 64 MiB blocks.
-const BLOCK_SMALL: u64 = 16 << 20;
+const BLOCK_SMALL: u64 = 8 << 20;
 /// Maximum single texture allocation size pooled on <= 14 GiB cards: larger
-/// textures (> 2 MiB) are few in count yet hold >50% of texture VRAM, so
-/// giving them committed allocations lets `let_go_idle` return 100% of their
+/// textures (> 512 KiB) are few in count yet hold most non-tiled texture VRAM,
+/// so giving them committed allocations lets `let_go_idle` return 100% of their
 /// VRAM to WDDM immediately with zero pool fragmentation.
-const POOL_MAX_SMALL: u64 = 2 << 20;
+const POOL_MAX_SMALL: u64 = 512 << 10;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while a 16+ GiB card has room ([`room`]): 4 GiB of them.

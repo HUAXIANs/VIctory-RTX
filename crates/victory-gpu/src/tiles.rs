@@ -119,7 +119,7 @@ fn parse_floor(value: Option<&str>) -> u64 {
         .and_then(|h| h.video_memory())
         .is_some_and(|[budget, ..]| budget <= 14 << 30)
     {
-        512 << 10
+        256 << 10
     } else {
         1 << 20
     };

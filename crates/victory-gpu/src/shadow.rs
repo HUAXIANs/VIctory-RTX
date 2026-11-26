@@ -169,8 +169,12 @@ pub(crate) fn cards() -> bool {
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
-///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
+/// - Unknown (`None`, e.g. WARP) or `< 10 GiB` (8 GB cards): `(16, 512)` MiB.
+/// - `10..=12 GiB` (12 GB cards like RTX 5070 Ti with `~11.17 GiB` WDDM budget,
+///   which run with levels-on-demand enabled): `1280` MiB cap with a `4 KiB`
+///   default floor ([`default_card_min_kb`]) so both large buffers (~1022 MiB)
+///   and small atomic/tile/bin buffers (< 1 MiB, ~100 MiB total) live in GDDR7
+///   VRAM instead of serializing GPU atomics and loads over PCIe.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
 ///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
@@ -181,15 +185,35 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
         return (16, 512);
     };
     let budget_mb = budget_bytes >> 20;
+    const TEN_GIB_MB: u64 = 10 * 1024;
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
+    if budget_mb < TEN_GIB_MB {
         (16, 512)
+    } else if budget_mb <= TWELVE_GIB_MB {
+        (1, 1280)
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
     } else {
         (1, (budget_mb / 4).min(8192))
     }
+}
+
+/// Default minimum buffer size in KiB for [`card_limits`] when neither
+/// `VICTORY_CARD_BUFFERS_MIN_MB` nor `VICTORY_CARD_BUFFERS_MIN_KB` is set.
+/// On 10..=12 GiB cards (e.g. RTX 5070 Ti), placing buffers >= 4 KiB into
+/// VRAM moves atomic counters, shadow-mask/tile/bin tables, and defrag
+/// metadata off PCIe system RAM (~55-65 ms/frame GPU savings for ~100 MiB).
+fn default_card_min_kb(local_vram_budget: Option<u64>) -> u64 {
+    const TEN_GIB_MB: u64 = 10 * 1024;
+    const TWELVE_GIB_MB: u64 = 12 * 1024;
+    if let Some(budget_bytes) = local_vram_budget {
+        let budget_mb = budget_bytes >> 20;
+        if (TEN_GIB_MB..=TWELVE_GIB_MB).contains(&budget_mb) {
+            return 4;
+        }
+    }
+    default_card_limits_mb(local_vram_budget).0.saturating_mul(1024)
 }
 
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
@@ -200,9 +224,13 @@ fn resolve_card_limits(
     min_mb_override: Option<u64>,
     max_mb_override: Option<u64>,
 ) -> (u64, u64) {
+    const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
-    let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
-    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(MIB);
+    let (_, default_max_mb) = default_card_limits_mb(local_vram_budget);
+    let min_bytes = match min_mb_override {
+        Some(mb) => mb.saturating_mul(MIB).max(MIB),
+        None => default_card_min_kb(local_vram_budget).saturating_mul(KIB),
+    };
     let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
     (min_bytes, max_bytes)
 }
@@ -302,7 +330,7 @@ pub(crate) fn card_room_kept() -> u64 {
     // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
-    const SEEN: u64 = 1 << 30;
+    const SEEN: u64 = 1280 << 20;
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
@@ -1466,11 +1494,11 @@ struct Workers {
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
+/// most (default 150 us; 0 turns spinning off): asleep, a thread is woken in
+/// 50+ us by Windows condvars, 95 times a frame.
 fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(150));
     if most == 0 {
         return;
     }
@@ -1484,7 +1512,7 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 8)
 }
 
 fn workers() -> &'static Workers {
@@ -5431,11 +5459,13 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure) and <= 12 GiB keep the 12 GB baseline.
+        // Unknown (WARP / query failure) and < 10 GiB keep the 8 GB baseline.
         assert_eq!(default_card_limits_mb(None), (16, 512));
         assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
+        // 12 GB tier (10..=12 GiB, e.g. RTX 5070 Ti ~11.17 GiB WDDM budget): 4 KiB default min, 1280 MiB max.
+        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (1, 1280));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (1, 1280));
+        assert_eq!(resolve_card_limits(Some(11 * GIB), None, None), (4 << 10, 1280 * MIB));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
         assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));

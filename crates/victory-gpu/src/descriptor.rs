@@ -654,7 +654,7 @@ pub(crate) fn constant_slot(
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.constant_at(index, buffer, gpu, size);
+        host.constant_at_rebind(index, buffer, gpu, size);
     }
 }
 
@@ -1207,6 +1207,27 @@ pub(crate) fn make_waiting() {
             }
         }
     }
+}
+
+/// Records dirty 4 KiB page copies of view-heap `SLOT_STRIDES`/`SLOT_TWINS`
+/// tables from CPU upload staging into GDDR7 VRAM. Returns `true` if any heap
+/// recorded work into `list`.
+#[cfg(windows)]
+pub(crate) fn record_strides_sync(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+) -> bool {
+    let mut any = false;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay live while `SHADER_HEAPS` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            any |= host.record_strides_sync(list);
+        }
+    }
+    any
 }
 
 fn record(handle: u64, view: View) {

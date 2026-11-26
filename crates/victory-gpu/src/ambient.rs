@@ -73,6 +73,13 @@ pub(crate) fn is_sky(container: &[u8]) -> bool {
 /// object cannot free the host copy while a list still reads it.
 static SKY_IMAGE: Mutex<Option<Arc<crate::resource::HostTexture>>> = Mutex::new(None);
 
+/// Returns the latest held sky dome texture (`128x128`, `R16G16B16A16_FLOAT`)
+/// so `draw.rs` can bind an SRV in the title's already-bound descriptor heap
+/// without calling `SetDescriptorHeaps` (avoiding a full GPU pipeline flush).
+pub(crate) fn sky_texture() -> Option<Arc<crate::resource::HostTexture>> {
+    SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Records the host copy of the sky dome render target (ignoring the second
 /// `R11G11B10_FLOAT` sky pass so the ambient curve never flickers between them).
 pub(crate) fn sky_drawn(image: usize) {
@@ -626,6 +633,9 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Optional sky-dome SRV already placed in the list's bound descriptor heap
+    /// (avoids switching descriptor heaps in [`Role::Radiance`]).
+    pub(crate) sky: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -709,55 +719,60 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
-                // Sample the held sky dome into `cells[SKY_SLOT]` when available
-                // (caller resets `host_heaps` after `ambient::after`).
-                if sky_gain > 0.0
-                    && let Some(sky_copy) = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                    && let Some(host) = host()
-                {
-                    let slot = pass.sky_next.fetch_add(1, Ordering::Relaxed) % SKY_SLOTS;
-                    let cpu = pass.sky_heap.GetCPUDescriptorHandleForHeapStart();
-                    let gpu = pass.sky_heap.GetGPUDescriptorHandleForHeapStart();
-                    let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: cpu.ptr + (slot * pass.sky_step) as usize,
-                    };
-                    let d = sky_copy.texture.GetDesc();
-                    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: d.Format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: 1,
-                                FirstArraySlice: 0,
-                                ArraySize: u32::from(d.DepthOrArraySize).max(1),
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
+                // Sample the held sky dome into `cells[SKY_SLOT]` when available.
+                // Prefer `views.sky` in the already-bound heap (zero heap switch);
+                // fall back to `pass.sky_heap` only if no dynamic slot was available.
+                if sky_gain > 0.0 {
+                    if let Some(sky_gpu) = views.sky {
+                        l.SetComputeRootDescriptorTable(1, sky_gpu);
+                        run(&pass.sky, 1, 1, 1);
+                    } else if let Some(sky_copy) = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                        && let Some(host) = host()
+                    {
+                        let slot = pass.sky_next.fetch_add(1, Ordering::Relaxed) % SKY_SLOTS;
+                        let cpu = pass.sky_heap.GetCPUDescriptorHandleForHeapStart();
+                        let gpu = pass.sky_heap.GetGPUDescriptorHandleForHeapStart();
+                        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu.ptr + (slot * pass.sky_step) as usize,
+                        };
+                        let d = sky_copy.texture.GetDesc();
+                        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: d.Format,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: 1,
+                                    FirstArraySlice: 0,
+                                    ArraySize: u32::from(d.DepthOrArraySize).max(1),
+                                    PlaneSlice: 0,
+                                    ResourceMinLODClamp: 0.0,
+                                },
                             },
-                        },
-                    };
-                    host.device
-                        .CreateShaderResourceView(&sky_copy.texture, Some(&srv), at);
-                    list.keep(&sky_copy.texture);
-                    list.keep(&pass.sky_heap);
-                    list.settle(
-                        &sky_copy,
-                        (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
-                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32,
-                    );
-                    l.SetDescriptorHeaps(&[Some(pass.sky_heap.clone())]);
-                    l.SetComputeRootSignature(&pass.root);
-                    l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
-                    l.SetComputeRootDescriptorTable(
-                        1,
-                        D3D12_GPU_DESCRIPTOR_HANDLE {
-                            ptr: gpu.ptr + u64::from(slot * pass.sky_step),
-                        },
-                    );
-                    l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-                    l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-                    run(&pass.sky, 1, 1, 1);
+                        };
+                        host.device
+                            .CreateShaderResourceView(&sky_copy.texture, Some(&srv), at);
+                        list.keep(&sky_copy.texture);
+                        list.keep(&pass.sky_heap);
+                        list.settle(
+                            &sky_copy,
+                            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+                                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32,
+                        );
+                        l.SetDescriptorHeaps(&[Some(pass.sky_heap.clone())]);
+                        l.SetComputeRootSignature(&pass.root);
+                        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+                        l.SetComputeRootDescriptorTable(
+                            1,
+                            D3D12_GPU_DESCRIPTOR_HANDLE {
+                                ptr: gpu.ptr + u64::from(slot * pass.sky_step),
+                            },
+                        );
+                        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                        run(&pass.sky, 1, 1, 1);
+                    }
                 }
                 KEPT.store(true, Ordering::Relaxed);
             }

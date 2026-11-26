@@ -1780,41 +1780,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
-    let mut first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
-    // For bindless levels-on-demand textures (which `draw.rs` unstages right
-    // after upload), skip unmapped top mip levels when sizing the staging
-    // buffer so a 4K texture with only its tail mip mapped allocates ~64 KiB
-    // of upload commit RAM instead of 16-22 MiB of zero-filled staging memory.
-    if on_demand && PICKING.get().is_some() && layout.slices == 1 && !layout.mips.is_empty() && layout.mips.len() <= 32 {
-        let start = memory as u64;
-        let viewed = crate::descriptor::host::first_viewed(start).map_or(0, u64::from);
-        let limit = crate::descriptor::host::next_start(start, start.saturating_add(layout.size))
-            .map_or(u64::MAX, |at| at - start);
-        let tail = (layout.first_tail_mip as usize).min(layout.mips.len());
-        let there = |from: u64, to: u64| {
-            to > from && to <= limit && committed(memory.wrapping_add(from as usize), (to - from) as usize)
-        };
-        let mut held = 0u32;
-        for (level, m) in layout.mips.iter().enumerate().take(tail) {
-            let end = if level == 0 { layout.slice_size } else { layout.mips[level - 1].offset };
-            if level as u64 >= viewed && there(m.offset, end) {
-                held |= 1 << level;
-            }
-        }
-        if tail < layout.mips.len() && there(0, layout.alignment.min(layout.slice_size)) {
-            for level in tail..layout.mips.len() {
-                if level as u64 >= viewed {
-                    held |= 1 << level;
-                }
-            }
-        }
-        if held != 0 {
-            let mapped_first = crate::resource::read_from(&layout, held.trailing_zeros());
-            first = first.max(mapped_first).min(mips - 1);
-        } else {
-            first = mips - 1;
-        }
-    }
+    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first

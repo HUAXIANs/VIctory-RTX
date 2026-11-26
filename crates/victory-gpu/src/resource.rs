@@ -1789,10 +1789,11 @@ fn room_percent(budget: u64) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|percent| percent.clamp(50, 97))
     });
-    // On <= 14 GiB GPUs (e.g. 12 GB RTX 5070 Ti), keep 15% headroom so live
-    // textures + RTs + buffers stay safely inside WDDM's budget without
-    // spilling into shared memory or stalling texture uploads.
-    custom.unwrap_or(if budget <= 14 << 30 { 85 } else { 90 })
+    // On <= 14 GiB cards, stop allocating new streaming textures at 85% of the
+    // live WDDM budget so driver/DWM/swapchain spikes never cross the ~90-92%
+    // WDDM paging cliff (which triples GPU frame time over PCIe).
+    let default = if budget <= 14 << 30 { 85 } else { 90 };
+    custom.unwrap_or(default)
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture

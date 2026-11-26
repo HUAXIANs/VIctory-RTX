@@ -2738,26 +2738,28 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
-            if role == crate::ambient::Role::Radiance {
-                self.host_heaps = [0, 0];
+            let (ran, switched_heaps) = self.ambient(list, p, role);
+            if ran {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                if switched_heaps {
+                    self.host_heaps = [0, 0];
+                }
             }
         }
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
-    /// (`crate::ambient`). Whether it recorded anything.
-    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+    /// (`crate::ambient`). Returns `(recorded, switched_heaps)`.
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> (bool, bool) {
         use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
-            return false;
+            return (false, false);
         };
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
-            return false;
+            return (false, false);
         };
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
@@ -2792,21 +2794,41 @@ impl State {
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
-            return false;
+            return (false, false);
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
-            return false;
+            return (false, false);
         }
-        crate::ambient::after(list, role, &Views {
+        // Place the sky dome SRV in a dynamic slot of the already-bound title
+        // descriptor heap so `ambient::after` never calls `SetDescriptorHeaps`.
+        let sky = if role == Role::Radiance
+            && let Some(sky_copy) = crate::ambient::sky_texture()
+            && let Some(slot) = heap.dynamic(1)
+        {
+            self.dynamic.push((self.heaps[0], slot, 1));
+            heap.sky_srv_at(slot, &sky_copy.texture);
+            list.keep(&sky_copy.texture);
+            list.settle(
+                &sky_copy,
+                (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+                    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32,
+            );
+            Some(heap.gpu_handle(slot))
+        } else {
+            None
+        };
+        let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
+            sky,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
-        })
+        });
+        (ran, ran && role == Role::Radiance && sky.is_none())
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3442,7 +3464,8 @@ impl State {
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        let need_raw = !matches!(used, Some(u) if u.kind == ResourceType::Cbv);
+                        host.constant_at_raw(index, &buffer, gpu, size, need_raw);
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -3977,12 +4000,14 @@ impl State {
             self.buffers_written();
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
-                && self.ambient(list, p, role)
             {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-                if role == crate::ambient::Role::Radiance {
-                    self.host_heaps = [0, 0];
+                let (ran, switched_heaps) = self.ambient(list, p, role);
+                if ran {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    if switched_heaps {
+                        self.host_heaps = [0, 0];
+                    }
                 }
             }
         } else {

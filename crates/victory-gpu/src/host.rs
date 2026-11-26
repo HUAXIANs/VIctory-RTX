@@ -154,15 +154,17 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
     let share = |percent: u64| budget / 100 * percent;
     if budget <= 14 << 30 {
-        // 8-12 GiB cards (e.g. RTX 5070 Ti 12 GB) have far less absolute
-        // headroom than 24 GiB cards: start evicting idle textures earlier so
-        // scene transitions never push WDDM past 100% budget.
-        if used < share(76) {
+        // 8-12 GiB cards (e.g. RTX 5070 Ti 12 GB) run with levels-on-demand
+        // enabled; WDDM begins demoting active GPU resources over PCIe past
+        // ~90% of the live budget (which dynamically shrinks down to ~9.8 GiB).
+        // Keep textures steady below 84%, evict >= 5s idle textures gently
+        // above 84%, and hold strictly below WDDM's 90% paging cliff.
+        if used < share(84) {
             (KEPT_MS, u64::MAX)
-        } else if used < share(84) {
-            (3_000, used - share(72))
+        } else if used < share(90) {
+            (IDLE_MS, used - share(80))
         } else {
-            (1_000, used - share(70))
+            (2_000, used - share(78))
         }
     } else if used < share(88) {
         (KEPT_MS, u64::MAX)
@@ -2589,6 +2591,9 @@ fn late_writes() -> bool {
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// Recycled prelude command lists for mirroring dirty `SLOT_STRIDES`/`SLOT_TWINS` pages to VRAM.
+static STRIDES_SYNC_POOL: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
@@ -2602,6 +2607,8 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Recycled prelude list that mirrored dirty `SLOT_STRIDES`/`SLOT_TWINS` pages to VRAM.
+    strides_sync: Option<Prelude>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -2618,6 +2625,7 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    strides_sync: Option<Prelude>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -4894,6 +4902,9 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    if let Some(prelude) = flight.strides_sync {
+                        self.strides_sync_done(prelude);
+                    }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -5165,6 +5176,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                strides_sync: sent.strides_sync,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -5220,6 +5232,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                strides_sync: sent.strides_sync,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -5363,6 +5376,9 @@ impl Host {
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(prelude) = flight.strides_sync {
+                            self.strides_sync_done(prelude);
                         }
                         landed.push((flight.lists, flight.order));
                     }
@@ -5646,6 +5662,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // Mirror any dirty 4 KiB pages of `SLOT_STRIDES`/`SLOT_TWINS` into GDDR7
+        // VRAM right before this submission's command lists execute.
+        let strides_sync = self.sync_strides();
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -5672,6 +5691,9 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                if let Some((_, ref sync_cmd)) = strides_sync {
+                    self.queue.ExecuteCommandLists(&[Some(sync_cmd.clone())]);
+                }
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -5706,6 +5728,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                strides_sync: strides_sync.map(|(p, _)| p),
             };
             working(was_working);
             return Some((submitted, sent));
@@ -5724,6 +5747,10 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        if let Some((_, ref sync_cmd)) = strides_sync {
+            // SAFETY: closed prelude list; runs strictly before `groups` on the same queue.
+            unsafe { self.queue.ExecuteCommandLists(&[Some(sync_cmd.clone())]) };
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -5774,6 +5801,9 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        if let Some((prelude, _)) = strides_sync {
+            self.strides_sync_done(prelude);
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -9349,6 +9379,91 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A read-only device-local buffer in `DEFAULT` heap memory (starting in
+    /// `COMMON`), used for shader-read tables such as `SLOT_STRIDES`/`SLOT_TWINS`.
+    pub(crate) fn default_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                not_resident(),
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        let made = made
+            .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)))
+            .and_then(|()| mapped(&self.device));
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no device-local table buffer");
+                None
+            }
+        }
+    }
+
+    /// Records dirty `SLOT_STRIDES`/`SLOT_TWINS` 4 KiB page copies into a
+    /// recycled prelude command list before a submission executes.
+    fn sync_strides(&self) -> Option<(Prelude, ID3D12CommandList)> {
+        let prelude = STRIDES_SYNC_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .or_else(|| self.make_prelude())?;
+        let (allocator, list) = &prelude;
+        // SAFETY: recycled after its prior submission's fence completed.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<Option<ID3D12CommandList>> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                let any = crate::descriptor::record_strides_sync(list);
+                list.Close()?;
+                if any {
+                    Ok(Some(list.cast()?))
+                } else {
+                    Ok(None)
+                }
+            })()
+        };
+        match recorded {
+            Ok(Some(cmd)) => Some((prelude, cmd)),
+            Ok(None) => {
+                STRIDES_SYNC_POOL.lock().unwrap_or_else(|e| e.into_inner()).push(prelude);
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not record strides/twins VRAM sync");
+                STRIDES_SYNC_POOL.lock().unwrap_or_else(|e| e.into_inner()).push(prelude);
+                None
+            }
+        }
+    }
+
+    fn strides_sync_done(&self, prelude: Prelude) {
+        STRIDES_SYNC_POOL.lock().unwrap_or_else(|e| e.into_inner()).push(prelude);
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect

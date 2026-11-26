@@ -1764,7 +1764,7 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             let waves = group.div_ceil(64);
                             let use_spin = !LOCAL_WAVES.get()
-                                && group >= 64
+                                && group > 64
                                 && (crosses || split_lds)
                                 && wide_div.iter().any(|&d| d);
                             if use_spin {
@@ -4523,8 +4523,9 @@ impl<'a> Lower<'a> {
 
     /// Per-console-wave arrival-counter synchronisation (`SpinSync`): the two host Wave32 halves
     /// of this console wave meet via LDS counters without blocking other console waves in the
-    /// thread group. Bounded at `1 << 12` polls (~25 us, >30x intra-SM warp skew) so co-scheduled
-    /// warps always sync cleanly while a desynchronised pair bails out long before any TDR risk.
+    /// thread group. Bounded at `1 << 15` polls (~200 us) so L2/texture-miss skew between the
+    /// two halves never trips `dead_bit`, while a genuinely desynchronised pair bails out once
+    /// and sets `dead_bit` long before any TDR risk.
     fn spin_meet(&mut self, at: usize, mine: Option<V>) -> (Option<(V, V)>, usize) {
         let spin = self.spin.expect("spin_meet without SpinSync");
         let thread = self.console_thread();
@@ -4579,8 +4580,11 @@ impl<'a> Lower<'a> {
         let add_one = self.s.m.cast(at, Cast::ZExt, any_act, i32t);
         let is_first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
         self.s.flags |= flags::WAVE_OPS;
+        // Keep `do_wait` strictly wave-uniform so every lane of the host Wave32
+        // warp enters `wait_entry -> spin_loop -> spin_exit -> cont` in lockstep,
+        // avoiding Independent Thread Scheduling divergence on NVIDIA Volta..Blackwell.
         let alive = self.s.m.bin(at, Bin::Xor, is_dead, tru);
-        let mut do_wait = self.s.m.bin(at, Bin::And, is_first, alive);
+        let mut do_wait = alive;
         if !spin.group.is_multiple_of(64) {
             let k32 = self.s.m.i32(32);
             let cw64 = self.s.m.bin(at, Bin::Shl, cw, six);
@@ -4590,18 +4594,37 @@ impl<'a> Lower<'a> {
             do_wait = self.s.m.bin(at, Bin::And, do_wait, has_partner);
         }
         let wait_entry = self.s.m.new_block();
+        let write_arrive = self.s.m.new_block();
         let spin_loop = self.s.m.new_block();
         let spin_exit = self.s.m.new_block();
+        let mark_dead = self.s.m.new_block();
         let cont = self.s.m.new_block();
         self.split_tail(at, cont);
         self.s.m.terminate(at, Term::CondBr(do_wait, wait_entry, cont));
 
-        let _ = self.s.m.atomic(wait_entry, Rmw::Add, my_c_ptr, add_one);
+        // Only `my_half` ever writes `my_c_ptr` (`other_half` only reads it),
+        // so lane 0 publishes the updated arrival counter with a single non-atomic
+        // shared store instead of a 32-lane serialized shared-memory atomic.
+        // Control reconverges immediately at `spin_loop` before `barrier(8)`.
+        let my_next = self.s.m.bin(wait_entry, Bin::Add, k, add_one);
         let need = self.s.m.bin(wait_entry, Bin::Add, k, one);
-        self.s.m.terminate(wait_entry, Term::Br(spin_loop));
+        self.s
+            .m
+            .terminate(wait_entry, Term::CondBr(is_first, write_arrive, spin_loop));
+
+        self.s.m.store(write_arrive, my_c_ptr, my_next);
+        self.s.m.terminate(write_arrive, Term::Br(spin_loop));
 
         let n_phi = self.s.m.phi(spin_loop, i32t);
-        let cur_c = self.s.m.atomic(spin_loop, Rmw::Add, other_c_ptr, zero);
+        // LDS memory fence (no group sync) publishes `my_c_ptr` to `other_half`
+        // and prevents ptxas from hoisting the shared load out of `spin_loop`,
+        // using a 1-cycle 32-lane broadcast load with zero atomic serialization.
+        self.s.op(spin_loop, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        let cur_c_raw = self.s.m.load(spin_loop, other_c_ptr);
+        // Broadcast lane 0's read so every lane makes the identical exit decision.
+        let cur_c = self
+            .s
+            .op(spin_loop, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[cur_c_raw]);
         let p_dead_bits = self.s.m.bin(spin_loop, Bin::And, cur_c, dead_bit);
         let p_dead = self.s.m.cmp(spin_loop, pred::NE, p_dead_bits, zero);
         let diff = self.s.m.bin(spin_loop, Bin::Sub, cur_c, need);
@@ -4613,17 +4636,31 @@ impl<'a> Lower<'a> {
         let timed_out = self.s.m.cmp(spin_loop, pred::IUGE, n_phi, cap);
         let done_or_dead = self.s.m.bin(spin_loop, Bin::Or, done_ok, p_dead);
         let exit_loop = self.s.m.bin(spin_loop, Bin::Or, done_or_dead, timed_out);
-        self.s.m.set_phi(n_phi, vec![(zero, wait_entry), (n_next, spin_loop)]);
+        self.s.m.set_phi(
+            n_phi,
+            vec![(zero, wait_entry), (zero, write_arrive), (n_next, spin_loop)],
+        );
         self.s.m.terminate(spin_loop, Term::CondBr(exit_loop, spin_exit, spin_loop));
 
-        let or_mask = self.s.m.select(spin_exit, done_ok, zero, dead_bit);
-        let _ = self.s.m.atomic(spin_exit, Rmw::Or, my_c_ptr, or_mask);
+        // On the happy path (`done_ok == true`), skip any shared write on exit;
+        // only on timeout or dead partner does lane 0 set `dead_bit`.
+        let fls = self.s.m.bool(false);
         let ok_i32 = self.s.m.cast(spin_exit, Cast::ZExt, done_ok, i32t);
-        self.s.m.terminate(spin_exit, Term::Br(cont));
+        let mark_flag = self.s.m.select(spin_exit, done_ok, fls, is_first);
+        self.s
+            .m
+            .terminate(spin_exit, Term::CondBr(mark_flag, mark_dead, cont));
+
+        let dead_val = self.s.m.bin(mark_dead, Bin::Or, my_next, dead_bit);
+        self.s.m.store(mark_dead, my_c_ptr, dead_val);
+        self.s.m.terminate(mark_dead, Term::Br(cont));
 
         let ok_phi = self.s.m.phi(cont, i32t);
-        self.s.m.set_phi(ok_phi, vec![(zero, at), (ok_i32, spin_exit)]);
-        let ok_wave = self.s.op(cont, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[ok_phi]);
+        self.s.m.set_phi(
+            ok_phi,
+            vec![(zero, at), (ok_i32, spin_exit), (ok_i32, mark_dead)],
+        );
+        let ok_wave = ok_phi;
         self.s.op(cont, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         let res = if let (Some(mine), Some(sb)) = (mine, slot_base) {
             let p0_idx = self.s.m.bin(cont, Bin::Add, sb, parity);
@@ -7140,7 +7177,12 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                let mut n = field(self, 0);
+                if props.0 & 0xFF == 11
+                    && let Some(&bias) = self.raw_bias.get(&h)
+                {
+                    n = self.s.m.bin(c, Bin::Sub, n, bias);
+                }
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))

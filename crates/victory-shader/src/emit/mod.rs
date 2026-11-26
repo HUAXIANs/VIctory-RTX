@@ -509,18 +509,15 @@ pub fn emit(
                 }
             }
         }
-        // Try exact Wave32 forms and fast `local waves` before branch widening
-        // (`VICTORY_WAVE_WIDE=1` forces widening ahead of approximate local
-        // waves; `VICTORY_WAVE_WIDE=0` disables widening). Material/lighting
-        // waterfall shaders (e.g. 2561af9577c47289) contain 20-90 cross-lane
-        // reads inside nested loops: widening injects nested SpinSync loops
-        // that cause 1s+ GPU stalls / TDRs, whereas per-warp local waves run
-        // the waterfall identically with zero barriers; `wide_fallback` still
-        // catches shaders that genuinely require widened branches.
+        // Try exact Wave32 forms and wave-wide branch widening before falling back
+        // to approximate per-warp `local waves` (`VICTORY_WAVE_WIDE=0` disables
+        // widening). Single-wave groups (`group == 64`) use hardware group sync;
+        // multi-wave groups (`group > 64`) use warp-convergent bounded `SpinSync`.
         let wide_env = std::env::var_os("VICTORY_WAVE_WIDE");
-        let wide_before = wide_env.as_deref().is_some_and(|v| v == "1");
-        let wide_fallback = wide_env.as_deref().is_none_or(|v| v != "0");
+        let wide_before = wide_env.as_deref().is_none_or(|v| v != "0");
+        let wide_fallback = wide_before;
         let mut deep_saved = None;
+        let mut wave_reduction_only = false;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -538,18 +535,32 @@ pub fn emit(
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
+                    // Pure LDS-free wave-reduction shaders (e.g. `ptfx_CS_lightAtlas_*`,
+                    // `CS_IrradianceCache_Shade*`) use `WaveActiveBitOr` to scalarize
+                    // per-wave light-list loops. Per-warp 32-lane `local waves` computes
+                    // each warp's exact light union with zero `SpinSync` overhead and
+                    // avoids TDRs when a particle half-wave exits the loop early.
+                    if matches!(
+                        &again,
+                        Err(ShaderError::Unsupported { what, .. })
+                            if *what == "a wave reduction where not every lane runs"
+                    ) && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() == 0)
+                    {
+                        wave_reduction_only = true;
+                    }
                 }
                 deep_saved = deep;
-                // Still stopped where not every lane runs: when explicitly requested via
-                // `VICTORY_WAVE_WIDE=1`, try wave-wide branches before approximate local waves.
-                if wide_before {
+                // Still stopped where not every lane runs: take per-lane branches
+                // wave-wide (with bounded `SpinSync` in `lower.rs`) before falling
+                // back to approximate per-warp local waves.
+                if wide_before && !wave_reduction_only {
                     let bases = [
                         deep_saved.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
                     ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
+                    for base in bases.into_iter().flatten() {
                         let again = widen(c, native, base, why);
                         report("wave-wide branches", &again);
                         if done(&again) {
@@ -604,7 +615,7 @@ pub fn emit(
         }
         // Final fallback: for shaders that still cannot emit Wave32 even with local waves
         // (e.g. LDS read+write in a lane-branch region), widen branches with bounded SpinSync.
-        if wide_fallback && !wide_before {
+        if wide_fallback && (!wide_before || wave_reduction_only) {
             let bases = [
                 deep_saved.as_ref().map(|f| &f.0),
                 forms[1].1.as_ref().map(|f| &f.0),
@@ -752,8 +763,10 @@ fn emit_program(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    // (DexNom/VIctory 5f4c3df4; also applies to mesh shader vertex outputs,
+    // PSVShaderKind::Mesh == 13, where float outputs packed with integers or
+    // marked `nointerpolation` carry explicit interpolation modes in PSV0.)
+    if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;
@@ -847,8 +860,8 @@ fn vertex_output_interpolation(
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
-    // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    // these stage and signature count fields (1 = Vertex, 13 = Mesh).
+    if info.len() < 36 || !matches!(info[24], 1 | 13) || info[29] == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
