@@ -222,6 +222,8 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
+    /// Current append tail per block id (follows splits spliced before a block's terminator).
+    tail: Vec<usize>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -387,8 +389,26 @@ impl Module {
     }
 
     pub fn new_block(&mut self) -> usize {
+        let id = self.blocks.len();
         self.blocks.push(Block::default());
-        self.blocks.len() - 1
+        self.tail.push(id);
+        id
+    }
+
+    /// Follows any spliced tails from `block` to its current append block.
+    pub fn resolve(&self, mut block: usize) -> usize {
+        while self.tail[block] != block {
+            block = self.tail[block];
+        }
+        block
+    }
+
+    /// Redirects future instruction appends and terminators targeting `from` to `to`.
+    pub fn redirect_appends(&mut self, from: usize, to: usize) {
+        let from = self.resolve(from);
+        if from != to {
+            self.tail[from] = to;
+        }
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -409,6 +429,7 @@ impl Module {
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        let block = self.resolve(block);
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
@@ -497,7 +518,27 @@ impl Module {
         self.insts[i as usize].op = Op::Phi(incoming);
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
+        let block = self.resolve(block);
         self.blocks[block].term = Some(t);
+    }
+
+    /// Moves `block`'s terminator (if any) to `cont` and rewrites existing phi
+    /// incoming references from `block` to `cont`, allowing control flow to be
+    /// spliced at the end of `block` before its original terminator.
+    pub fn move_tail(&mut self, block: usize, cont: usize) {
+        let block = self.resolve(block);
+        if let Some(term) = self.blocks[block].term.take() {
+            self.blocks[cont].term = Some(term);
+        }
+        for inst in &mut self.insts {
+            if let Op::Phi(incoming) = &mut inst.op {
+                for (_, pred) in incoming.iter_mut() {
+                    if *pred == block {
+                        *pred = cont;
+                    }
+                }
+            }
+        }
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
