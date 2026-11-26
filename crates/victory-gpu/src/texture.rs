@@ -724,7 +724,7 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if crate::resource::held_only() || crate::tiles::wanted() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -804,9 +804,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.expected.store(there, Relaxed);
     }
     const COPY_DEST: u32 = 0x400;
-    // A texture cut from a block may lie where another did: what the card
-    // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // A texture cut from a block (or reserved) may alias memory another
+    // texture used: wait for prior work before the first upload. Committed
+    // resources cannot appear in an aliasing barrier (`E_INVALIDARG`).
+    if copy.aliased && !staging.uploaded.load(Relaxed) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1410,7 +1411,10 @@ impl Staging {
             let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
+            let mut held = self.held_levels(judged);
+            if self.first > 0 && self.first < 32 {
+                held &= !((1u32 << self.first) - 1);
+            }
             self.detiled.store(held, Relaxed);
             held
         } else {
@@ -1776,7 +1780,41 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
-    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    let mut first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    // For bindless levels-on-demand textures (which `draw.rs` unstages right
+    // after upload), skip unmapped top mip levels when sizing the staging
+    // buffer so a 4K texture with only its tail mip mapped allocates ~64 KiB
+    // of upload commit RAM instead of 16-22 MiB of zero-filled staging memory.
+    if on_demand && PICKING.get().is_some() && layout.slices == 1 && !layout.mips.is_empty() && layout.mips.len() <= 32 {
+        let start = memory as u64;
+        let viewed = crate::descriptor::host::first_viewed(start).map_or(0, u64::from);
+        let limit = crate::descriptor::host::next_start(start, start.saturating_add(layout.size))
+            .map_or(u64::MAX, |at| at - start);
+        let tail = (layout.first_tail_mip as usize).min(layout.mips.len());
+        let there = |from: u64, to: u64| {
+            to > from && to <= limit && committed(memory.wrapping_add(from as usize), (to - from) as usize)
+        };
+        let mut held = 0u32;
+        for (level, m) in layout.mips.iter().enumerate().take(tail) {
+            let end = if level == 0 { layout.slice_size } else { layout.mips[level - 1].offset };
+            if level as u64 >= viewed && there(m.offset, end) {
+                held |= 1 << level;
+            }
+        }
+        if tail < layout.mips.len() && there(0, layout.alignment.min(layout.slice_size)) {
+            for level in tail..layout.mips.len() {
+                if level as u64 >= viewed {
+                    held |= 1 << level;
+                }
+            }
+        }
+        if held != 0 {
+            let mapped_first = crate::resource::read_from(&layout, held.trailing_zeros());
+            first = first.max(mapped_first).min(mips - 1);
+        } else {
+            first = mips - 1;
+        }
+    }
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first

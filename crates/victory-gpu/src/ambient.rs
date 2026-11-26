@@ -34,12 +34,15 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+use crate::object::This;
 
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +59,65 @@ pub(crate) enum Role {
     /// glossy indoor surfaces (floors, counters, glass), so we cap them to
     /// a multiple of the live room radiance (after Belobug `44dcd43`).
     Reflect,
+}
+
+/// Whether a pixel shader draws the sky dome the title reflects
+/// (`ps_sky_paraboloid_reflection`, Belobug `e48eb83`).
+pub(crate) fn is_sky(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"ps_sky_paraboloid_reflection";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// The sky dome (`128x128`, `R16G16B16A16_FLOAT`) last drawn by
+/// `ps_sky_paraboloid_reflection`, held by `Arc` so the title releasing its
+/// object cannot free the host copy while a list still reads it.
+static SKY_IMAGE: Mutex<Option<Arc<crate::resource::HostTexture>>> = Mutex::new(None);
+
+/// Records the host copy of the sky dome render target (ignoring the second
+/// `R11G11B10_FLOAT` sky pass so the ambient curve never flickers between them).
+pub(crate) fn sky_drawn(image: usize) {
+    let Some(copy) = crate::resource::host_copy(image as This) else {
+        return;
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    if d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            width = d.Width,
+            height = d.Height,
+            slices = d.DepthOrArraySize,
+            "ambient stand-in following sky dome (ps_sky_paraboloid_reflection)"
+        );
+    });
+    let mut held = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.as_ref().is_some_and(|h| Arc::ptr_eq(h, &copy)) {
+        *held = Some(copy);
+    }
+}
+
+/// Sky-dome following curve `[gain, least, power]` (`VICTORY_AMBIENT_SKY=off`
+/// disables sky anchoring; default `[0.36, 0.05, 0.4]` from Belobug `4f62c2a`).
+fn sky_follow() -> Option<[f32; 3]> {
+    static SET: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_SKY").unwrap_or_default();
+        if set.trim() == "off" || set.trim() == "0" {
+            return None;
+        }
+        let mut follow = [0.36f32, 0.05, 0.4];
+        for (to, v) in follow.iter_mut().zip(set.split(',')) {
+            if let Ok(v) = v.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                *to = v;
+            }
+        }
+        Some(follow)
+    })
 }
 
 /// The program's part in this, by its name in the container.
@@ -103,7 +165,12 @@ fn parse(set: &str) -> Set {
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+    *SET.get_or_init(|| match std::env::var("VICTORY_AMBIENT") {
+        Ok(val) => parse(&val),
+        // Default on when ray tracing is off so direct launches still have full
+        // directional GI + sky anchoring + volumetric air + reflection bounds.
+        Err(_) => Set::Estimate(0.8),
+    })
 }
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
@@ -112,12 +179,17 @@ pub(crate) fn on() -> bool {
 }
 
 /// The most the air scatters, as a multiple of the light around
-/// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+/// (`VICTORY_AMBIENT_AIR=<multiple>`; default `2.5`, `0` leaves untouched).
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    *SET.get_or_init(|| match std::env::var("VICTORY_AMBIENT_AIR") {
+        Ok(set) => set
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0),
+        Err(_) => 2.5,
     })
 }
 
@@ -138,6 +210,23 @@ fn reflect_cap() -> f32 {
     })
 }
 
+/// Minimum reflection brightness relative to the ambient light when rays do not
+/// run (`VICTORY_AMBIENT_REFLECT_FLOOR=<multiple>`, default `0.15`, Belobug
+/// `c3bd561`: keeps outdoor water and glass from crushing pitch black).
+fn reflect_floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let Ok(set) = std::env::var("VICTORY_AMBIENT_REFLECT_FLOOR") else {
+            return 0.15;
+        };
+        set.trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.15)
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -154,23 +243,54 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#define SKY_SLOT (2 * CELLS + 1)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float reflect_cap;
+    float reflect_floor; float sky_gain; float sky_least; float sky_power;
 };
-// Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are.
+// Cells: 0..CELLS surface radiance, CELLS slow mean, CELLS+1..2*CELLS+1 cell positions,
+// SKY_SLOT (2*CELLS+1) sky dome anchor (rgb = sky-following ambient, a = 1 when valid).
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+#ifdef SKY
+Texture2DArray<float4> sky : register(t0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void sample_sky() {
+    uint sw, sh, slices;
+    sky.GetDimensions(sw, sh, slices);
+    if (sw == 0 || sh == 0 || sky_gain <= 0.0) {
+        cells[SKY_SLOT] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    float3 sum = 0.0;
+    const int N = 8;
+    for (int y = 0; y < N; y++) {
+        for (int x = 0; x < N; x++) {
+            float3 there = sky.Load(int4((x * 2 + 1) * sw / (N * 2), (y * 2 + 1) * sh / (N * 2), 0, 0)).rgb;
+            if (any(isnan(there)) || any(isinf(there))) there = 0.0;
+            sum += clamp(there, 0.0, 8.0);
+        }
+    }
+    float3 mean = sum / (N * N);
+    float m = dot(mean, LUMA);
+    const float3 NIGHT = float3(0.6, 0.75, 1.0);
+    float3 hue = lerp(NIGHT, lerp(float3(1.0, 1.0, 1.0), mean / max(m, 1e-6), 0.5), saturate(m / 0.05));
+    float3 sky_light = hue * (sky_gain * pow(max(m, 0.0), sky_power) + sky_least);
+    cells[SKY_SLOT] = float4(sky_light, 1.0);
+}
+#endif
 
 #if defined(PLACE) || defined(GATHER) || defined(RAISE)
 Texture2D<float> depth : register(t0);
@@ -302,14 +422,19 @@ void clamp_reflect(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float3 seen_there = unpack(light[at.xy]);
     if (any(isnan(seen_there)) || any(isinf(seen_there))) {
-        light[at.xy] = 0u;
-        return;
+        seen_there = 0.0;
     }
-    float3 around = constant > 0.0 ? float3(1.0, 0.98, 0.94) * constant : cells[CELLS].rgb * level;
+    float4 sky_est = cells[SKY_SLOT];
+    float3 room = constant > 0.0 ? float3(1.0, 0.98, 0.94) * constant : cells[CELLS].rgb * level;
+    float3 around = sky_est.a > 0.0 ? lerp(room, sky_est.rgb, 0.35) : room;
     float cap = max(dot(around, LUMA) * reflect_cap, 1e-4);
     float has = dot(seen_there, LUMA);
+    float3 floor_light = around * reflect_floor;
+    float floor_luma = dot(floor_light, LUMA);
     if (has > cap) {
         light[at.xy] = pack(seen_there * (cap / has));
+    } else if (reflect_floor > 0.0 && has < floor_luma) {
+        light[at.xy] = pack(floor_light);
     }
 }
 #endif
@@ -373,7 +498,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float4 sky_est = cells[SKY_SLOT];
+    if (sky_est.a > 0.0) {
+        float3 sky_anchor = sky_est.rgb * open;
+        found = max(lerp(found, sky_anchor, 0.25), sky_anchor * 0.30);
+    }
     float3 was = unpack(light[p]);
+    if (any(isnan(was)) || any(isinf(was))) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -384,15 +515,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer (includes 1 extra slot for the sky-dome anchor)
+/// and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+/// Ring of SRV slots for sampling the sky dome in `sample_sky`.
+const SKY_SLOTS: u32 = 128;
 
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    sky: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
@@ -400,6 +535,9 @@ struct Pass {
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    sky_heap: ID3D12DescriptorHeap,
+    sky_step: u32,
+    sky_next: AtomicU32,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -425,16 +563,29 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
+    let sky = pipeline("SKY", s!("sample_sky"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("clamp_reflect"))?;
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // SAFETY: plain heap creation and increment size query.
+    let (sky_heap, sky_step) = unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: SKY_SLOTS,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        (heap, device.GetDescriptorHandleIncrementSize(kind))
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        sky,
         place,
         gather,
         raise,
@@ -442,6 +593,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflect,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        sky_heap,
+        sky_step,
+        sky_next: AtomicU32::new(0),
     })
 }
 
@@ -481,7 +635,6 @@ pub(crate) struct Views {
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
-    use std::sync::atomic::Ordering;
     let Some(pass) = pass() else {
         return false;
     };
@@ -499,19 +652,27 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Reflect && reflect_cap() == 0.0 {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 5 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
-        }
+    static SAID: [AtomicBool; 4] = [
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    ];
+    let role_idx = match role {
+        Role::Resolve => 0,
+        Role::Radiance => 1,
+        Role::Air => 2,
+        Role::Reflect => 3,
+    };
+    if !SAID[role_idx].swap(true, Ordering::Relaxed) {
+        tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
+    let [sky_gain, sky_least, sky_power] = sky_follow().unwrap_or([0.0, 0.0, 0.4]);
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -521,6 +682,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = reflect_cap().to_bits();
+    words[12] = reflect_floor().to_bits();
+    words[13] = sky_gain.to_bits();
+    words[14] = sky_least.to_bits();
+    words[15] = sky_power.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -528,7 +693,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         if role == Role::Resolve {
             l.SetComputeRootDescriptorTable(1, views.depth);
         }
@@ -544,6 +709,56 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                // Sample the held sky dome into `cells[SKY_SLOT]` when available
+                // (caller resets `host_heaps` after `ambient::after`).
+                if sky_gain > 0.0
+                    && let Some(sky_copy) = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    && let Some(host) = host()
+                {
+                    let slot = pass.sky_next.fetch_add(1, Ordering::Relaxed) % SKY_SLOTS;
+                    let cpu = pass.sky_heap.GetCPUDescriptorHandleForHeapStart();
+                    let gpu = pass.sky_heap.GetGPUDescriptorHandleForHeapStart();
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: cpu.ptr + (slot * pass.sky_step) as usize,
+                    };
+                    let d = sky_copy.texture.GetDesc();
+                    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: d.Format,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                                FirstArraySlice: 0,
+                                ArraySize: u32::from(d.DepthOrArraySize).max(1),
+                                PlaneSlice: 0,
+                                ResourceMinLODClamp: 0.0,
+                            },
+                        },
+                    };
+                    host.device
+                        .CreateShaderResourceView(&sky_copy.texture, Some(&srv), at);
+                    list.keep(&sky_copy.texture);
+                    list.keep(&pass.sky_heap);
+                    list.settle(
+                        &sky_copy,
+                        (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32,
+                    );
+                    l.SetDescriptorHeaps(&[Some(pass.sky_heap.clone())]);
+                    l.SetComputeRootSignature(&pass.root);
+                    l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+                    l.SetComputeRootDescriptorTable(
+                        1,
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: gpu.ptr + u64::from(slot * pass.sky_step),
+                        },
+                    );
+                    l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    run(&pass.sky, 1, 1, 1);
+                }
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),

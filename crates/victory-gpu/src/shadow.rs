@@ -4818,13 +4818,16 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let old = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    if let Some(old) = old.and_then(|e| e.shadow) {
+        crate::host::retire(old);
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -5361,11 +5364,11 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
-    /// The largest, and no view the title made on purpose: off its dwords.
+    const MANY: usize = 512;
+    const LATELY: u64 = 1024;
+    /// The largest copy made for an individual unaligned view.
     const MOST: u64 = 64 << 20;
-    if len == 0 || len > MOST || !address.is_multiple_of(4) {
+    if len == 0 || len > MOST {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);

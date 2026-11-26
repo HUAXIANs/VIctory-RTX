@@ -1182,6 +1182,11 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// True when the resource is placed (`pool::texture`) or reserved
+    /// (`CreateReservedResource`), so `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` is
+    /// legal; false for `CreateCommittedResource` (where D3D12 rejects aliasing
+    /// barriers with `E_INVALIDARG`).
+    pub(crate) aliased: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1546,6 +1551,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         const TEXTURE_2D: u32 = 3;
         let mut tiled = None;
         let mut texture = None;
+        let mut aliased = false;
         let shape_fits = fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
@@ -1562,7 +1568,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1572,6 +1578,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             if cut.is_some() {
                 tiled = cut;
                 texture = reserved;
+                aliased = true;
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
@@ -1587,7 +1594,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(&r.desc.from_level(base), r.host.state, clear).map(|(t, a)| {
+                aliased = a;
+                t
+            }),
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1610,6 +1620,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.aliased = aliased;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -1726,10 +1737,18 @@ pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
+        let default_mb = if crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, ..]| budget <= 14 << 30)
+        {
+            2560
+        } else {
+            3072
+        };
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or(default_mb << 20, |mb| mb.min(8192) << 20)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -1770,9 +1789,10 @@ fn room_percent(budget: u64) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|percent| percent.clamp(50, 97))
     });
-    // On <= 14 GiB GPUs (e.g. 12 GB RTX 5070 Ti), reserve ~16% headroom so
-    // sudden scene render-target spikes never push WDDM over budget.
-    custom.unwrap_or(if budget <= 14 << 30 { 84 } else { 90 })
+    // On <= 14 GiB GPUs (e.g. 12 GB RTX 5070 Ti), keep 15% headroom so live
+    // textures + RTs + buffers stay safely inside WDDM's budget without
+    // spilling into shared memory or stalling texture uploads.
+    custom.unwrap_or(if budget <= 14 << 30 { 85 } else { 90 })
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2302,6 +2322,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            aliased: false,
         }
     }
 
@@ -2327,6 +2348,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            aliased: true,
         }
     }
 }
@@ -2407,19 +2429,20 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     host_texture_as(desc, state, clear, false)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// tiles level by level (`crate::tiles`). Returns `(resource, aliased)` where
+/// `aliased` is true for placed/reserved resources and false for committed ones.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2475,8 +2498,10 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
+    // in no texel). Never bypass `reserved`: levels-on-demand (`crate::tiles`)
+    // requires `CreateReservedResource` below.
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -2492,7 +2517,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2543,7 +2568,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, reserved))
 }
 
 /// The host copy of title texture `this` if it is made and was made

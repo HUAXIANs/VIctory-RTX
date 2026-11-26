@@ -318,6 +318,9 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Portable raw-twin byte alignment bias (`0, 4, 8, 12`) per raw buffer
+    /// handle ([`super::shader::TWIN_BIAS_SHIFT`]).
+    raw_bias: HashMap<V, V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1402,7 +1405,12 @@ fn own_bits_on() -> bool {
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
 pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views() | super::shader::raw_twin_table(),
+        host_rdna(),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1994,6 +2002,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            raw_bias: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -4514,8 +4523,8 @@ impl<'a> Lower<'a> {
 
     /// Per-console-wave arrival-counter synchronisation (`SpinSync`): the two host Wave32 halves
     /// of this console wave meet via LDS counters without blocking other console waves in the
-    /// thread group. Bounded at `1 << 19` polls (~1 ms) so warp skew never trips false timeouts
-    /// while a desynchronised pair still bails out far below Windows' 2 s TDR timeout.
+    /// thread group. Bounded at `1 << 12` polls (~25 us, >30x intra-SM warp skew) so co-scheduled
+    /// warps always sync cleanly while a desynchronised pair bails out long before any TDR risk.
     fn spin_meet(&mut self, at: usize, mine: Option<V>) -> (Option<(V, V)>, usize) {
         let spin = self.spin.expect("spin_meet without SpinSync");
         let thread = self.console_thread();
@@ -4600,7 +4609,7 @@ impl<'a> Lower<'a> {
         let p_alive = self.s.m.bin(spin_loop, Bin::Xor, p_dead, tru);
         let done_ok = self.s.m.bin(spin_loop, Bin::And, arrived, p_alive);
         let n_next = self.s.m.bin(spin_loop, Bin::Add, n_phi, one);
-        let cap = self.s.m.i32(1 << 19);
+        let cap = self.s.m.i32(1 << 12);
         let timed_out = self.s.m.cmp(spin_loop, pred::IUGE, n_phi, cap);
         let done_or_dead = self.s.m.bin(spin_loop, Bin::Or, done_ok, p_dead);
         let exit_loop = self.s.m.bin(spin_loop, Bin::Or, done_or_dead, timed_out);
@@ -4659,7 +4668,14 @@ impl<'a> Lower<'a> {
             return (lo, hi, at);
         }
         let at = self.s.m.resolve(at);
-        if self.spin.is_some() && at != self.s.entry && self.wide_div.get(ir_b).copied().unwrap_or(true) {
+        // When `SpinSync` is active on a group >= 64 shader with widened
+        // branches, also use bounded `spin_meet` at any block marked `fence_only`
+        // (e.g. after a loop-limit abort path) so no wave can ever deadlock on
+        // a hardware group barrier.
+        if self.spin.is_some()
+            && at != self.s.entry
+            && (self.wide_div.get(ir_b).copied().unwrap_or(true) || self.fence_only.contains(&ir_b))
+        {
             let (res, cont) = self.spin_meet(at, Some(mine));
             let (lo, hi) = res.expect("spin_meet result");
             return (lo, hi, cont);
@@ -5929,7 +5945,10 @@ impl<'a> Lower<'a> {
             return;
         }
         self.lds_phase = 0;
-        if self.spin.is_some() && self.wide_div.get(self.cur_ir).copied().unwrap_or(true) {
+        if self.spin.is_some()
+            && (self.wide_div.get(self.cur_ir).copied().unwrap_or(true)
+                || self.fence_only.contains(&self.cur_ir))
+        {
             let _ = self.spin_meet(self.cur, None);
             return;
         }
@@ -6606,6 +6625,16 @@ impl<'a> Lower<'a> {
     /// computes their offsets in 32-bit registers, and `x - 4` and `x` at
     /// `x = 0` are one dword out of the view and its first one, where one
     /// call from `x - 4` on would read both out of it.
+    /// Adds the portable raw-twin 16-byte alignment bias (`0, 4, 8, 12`) to a
+    /// raw buffer byte offset when handle `h` came from the portable twin table.
+    fn biased_byte(&mut self, block: usize, h: V, byte: V) -> V {
+        if let Some(&bias) = self.raw_bias.get(&h) {
+            self.s.m.bin(block, Bin::Add, byte, bias)
+        } else {
+            byte
+        }
+    }
+
     fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
@@ -6712,16 +6741,17 @@ impl<'a> Lower<'a> {
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
+            let raw_addr = self.biased_byte(self.cur, h, addr);
             let mut raw = Vec::new();
             let wide = Self::wide_loads();
             if wide {
-                let dwords = self.raw_dwords(h, addr, count);
+                let dwords = self.raw_dwords(h, raw_addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
             }
             for k in 0..if wide { 0 } else { count } {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = self.s.m.bin(b, Bin::Add, raw_addr, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -6771,6 +6801,7 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
+            let addr = self.biased_byte(self.cur, h, addr);
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
@@ -7307,6 +7338,7 @@ impl<'a> Lower<'a> {
     fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
+        let off = self.biased_byte(c, h, off);
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
@@ -7717,13 +7749,16 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded, bias) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                if let Some(bias) = bias {
+                    self.raw_bias.insert(h, bias);
+                }
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -7770,8 +7805,12 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let (index, bounded, bias) = self.raw_twin(src, phi, sampler, props);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                if let Some(bias) = bias {
+                    self.raw_bias.insert(h, bias);
+                }
+                Ok(h)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -7789,16 +7828,24 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let (index, bounded, bias) = self.raw_twin(src, index, sampler, props);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                if let Some(bias) = bias {
+                    self.raw_bias.insert(h, bias);
+                }
+                Ok(h)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                let (index, bounded, bias) = self.raw_twin(src, index, sampler, props);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded);
+                if let Some(bias) = bias {
+                    self.raw_bias.insert(h, bias);
+                }
+                Ok(h)
             }
         }
     }
@@ -7809,17 +7856,20 @@ impl<'a> Lower<'a> {
     /// twin of that slot ([`super::shader::raw_views`]), whose reads end where
     /// the view does. Everything else (textures, typed buffers, tables'
     /// constant buffers) stays in place. And whether it is a twin's (inside
-    /// the host's heap).
+    /// the host's heap), plus an optional 4-bit byte bias for off-16-byte views
+    /// in portable twin-table mode.
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool, Option<V>) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
+        const IS_UAV: u32 = 0x1000;
         let first = super::shader::raw_views();
+        let table_limit = if first == 0 { super::shader::raw_twin_table() } else { 0 };
         let picked = |leaf: &&Source| {
             let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
                 return false;
@@ -7831,16 +7881,72 @@ impl<'a> Lower<'a> {
                     p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
                 })
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
-            return (index, false);
+        if (first == 0 && table_limit == 0)
+            || sampler
+            || !matches!(props.0 & 0xFF, RAW | CONSTANT)
+            || !src.leaves().iter().all(picked)
+        {
+            return (index, false, None);
         }
         let c = self.cur;
-        let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
         let i32t = self.s.t.i32;
-        // (As `dx.op.binary` UMin, see `heap_handle`.)
-        let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        self.s.m.tag(index, Tag::Clamp);
-        (self.s.m.bin(c, Bin::Or, index, first), true)
+        if first != 0 {
+            let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
+            // (As `dx.op.binary` UMin, see `heap_handle`.)
+            let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.s.m.tag(index, Tag::Clamp);
+            return (self.s.m.bin(c, Bin::Or, index, first), true, None);
+        }
+        // Portable capped-heap twin table (`SLOT_TWINS`): load the 32-bit
+        // routing word for `clamped = umin(index, table_limit)`.
+        let last = self.s.m.i32(table_limit);
+        let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.s.m.tag(clamped, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, clamped, two);
+        let h = self.s.root_srv_handle(super::shader::SLOT_TWINS);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let loaded = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, loaded, 0);
+        let entry = self.as_int(f);
+        let zero = self.s.m.i32(0);
+        let kind = props.0 & 0xFF;
+        if kind == CONSTANT {
+            let bit = self.s.m.i32(super::shader::TWIN_IS_CBV);
+            let flagged = self.s.m.bin(c, Bin::And, entry, bit);
+            let is_cbv = self.s.m.cmp(c, pred::NE, flagged, zero);
+            let null_cbv = self.s.m.i32(table_limit - 3);
+            return (self.s.m.select(c, is_cbv, clamped, null_cbv), true, None);
+        }
+        let slot_mask = self.s.m.i32(super::shader::TWIN_SLOT_MASK);
+        let raw_slot = self.s.m.bin(c, Bin::And, entry, slot_mask);
+        let bias_shift = self.s.m.i32(super::shader::TWIN_BIAS_SHIFT);
+        let bias_mask = self.s.m.i32(super::shader::TWIN_BIAS_MASK);
+        let shifted = self.s.m.bin(c, Bin::LShr, entry, bias_shift);
+        let bias = self.s.m.bin(c, Bin::And, shifted, bias_mask);
+        let uav_bit = self.s.m.i32(super::shader::TWIN_IS_UAV);
+        let uav_flagged = self.s.m.bin(c, Bin::And, entry, uav_bit);
+        let is_twin_uav = self.s.m.cmp(c, pred::NE, uav_flagged, zero);
+        if props.0 & IS_UAV != 0 {
+            let self_bit = self.s.m.i32(super::shader::TWIN_SELF_UAV);
+            let self_flagged = self.s.m.bin(c, Bin::And, entry, self_bit);
+            let is_self_uav = self.s.m.cmp(c, pred::NE, self_flagged, zero);
+            let null_uav = self.s.m.i32(table_limit - 2);
+            let twin_or_null = self.s.m.select(c, is_twin_uav, raw_slot, null_uav);
+            (self.s.m.select(c, is_self_uav, clamped, twin_or_null), true, Some(bias))
+        } else {
+            let null_srv = self.s.m.i32(table_limit - 1);
+            (self.s.m.select(c, is_twin_uav, null_srv, raw_slot), true, Some(bias))
+        }
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
@@ -12264,6 +12370,7 @@ impl<'a> Lower<'a> {
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
             let h = self.handle(site, src, false, (11 | u, 0))?;
+            let byte = self.biased_byte(c, h, byte);
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -12345,7 +12452,9 @@ impl<'a> Lower<'a> {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let byte = self.biased_byte(c, h, byte);
+                    (h, [byte, iu, iu])
                 }
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
@@ -12355,7 +12464,11 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (12 | u, stride))?;
                     (h, [index, off, iu])
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => {
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let off = self.biased_byte(c, h, off);
+                    (h, [off, iu, iu])
+                }
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -12448,7 +12561,9 @@ impl<'a> Lower<'a> {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        let h = self.handle(site, src, false, (11 | u, 0))?;
+                        let byte = self.biased_byte(c, h, byte);
+                        args.push(h);
                         args.extend([byte, iu]);
                     }
                     Some(index) => {
@@ -12460,7 +12575,9 @@ impl<'a> Lower<'a> {
                         args.extend([index, off]);
                     }
                     None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        let h = self.handle(site, src, false, (11 | u, 0))?;
+                        let off = self.biased_byte(c, h, off);
+                        args.push(h);
                         args.extend([off, iu]);
                     }
                 }
@@ -12520,6 +12637,7 @@ impl<'a> Lower<'a> {
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let byte = self.biased_byte(c, h, byte);
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -12546,6 +12664,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let off = self.biased_byte(c, h, off);
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",

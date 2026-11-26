@@ -411,12 +411,19 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let mut workers = worker_count(
+            asked,
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
+        // On high-core-count CPUs, 16+ simultaneous driver DXIL->SASS compiles
+        // (`ptxas`) can spike 4-6 GiB of transient commit RAM during cold
+        // cache warm; cap the default to 6 unless explicitly overridden.
+        if asked.is_none() {
+            workers = workers.min(6);
+        }
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {

@@ -517,12 +517,27 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 pub(crate) fn pipeline(
     name: &str,
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+    mut create: impl FnMut() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+    let mut make_retry = || {
+        let mut last = create();
+        for _ in 0..2 {
+            if let Err(ref e) = last
+                && e.code().0 == E_OUTOFMEMORY
+            {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                last = create();
+            } else {
+                break;
+            }
+        }
+        last
+    };
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return make_retry();
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -548,7 +563,7 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        make_retry()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {

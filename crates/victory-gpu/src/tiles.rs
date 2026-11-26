@@ -71,19 +71,27 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
-/// Whether textures are made this way: the switch
-/// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
-/// zeros from, and drops writes to, levels without memory (tiled resources
-/// tier 2).
+/// Whether textures are made this way: on by default on <= 14 GiB cards
+/// (saving 2-3 GiB of VRAM for unmapped streaming mip levels; commit a26859f
+/// verified 3.1 GiB saved on RTX 4070 with zero device losses) and opt-in via
+/// `VICTORY_LEVELS_ON_DEMAND=1` on larger cards (`=0` forces off), requiring a
+/// card that reads zeros from and drops writes to unmapped tiles (Tiled
+/// Resources Tier 2+).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+        let env = std::env::var("VICTORY_LEVELS_ON_DEMAND").ok();
+        if env.as_deref().is_some_and(|v| v.trim() == "0") {
             return false;
         }
         let Some(host) = host() else {
             return false;
         };
+        let explicit = env.as_deref().is_some_and(|v| v.trim() == "1");
+        let small_vram = host.video_memory().is_some_and(|[budget, ..]| budget <= 14 << 30);
+        if !explicit && !small_vram {
+            return false;
+        }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: a plain query into a struct of its own size.
         let asked = unsafe {
@@ -98,17 +106,26 @@ pub(crate) fn wanted() -> bool {
         tracing::info!(
             tier,
             on,
+            small_vram,
             floor_kb = floor() >> 10,
-            "host copies of title textures take the card's memory level by level (VICTORY_LEVELS_ON_DEMAND=1)"
+            "host copies of title textures take the card's memory level by level (VICTORY_LEVELS_ON_DEMAND)"
         );
         on
     })
 }
 
 fn parse_floor(value: Option<&str>) -> u64 {
+    let default = if host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, ..]| budget <= 14 << 30)
+    {
+        512 << 10
+    } else {
+        1 << 20
+    };
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(1 << 20, |kb| kb.max(64).saturating_mul(1024))
+        .map_or(default, |kb| kb.max(64).saturating_mul(1024))
 }
 
 /// The bytes from which a texture is made this way: a megabyte, or

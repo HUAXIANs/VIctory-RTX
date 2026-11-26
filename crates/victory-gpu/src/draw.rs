@@ -716,6 +716,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         .min(if srv { limit } else { 1 << 16 });
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
+        if srv && list.first_use(shadow.buffer.as_raw() as usize) {
+            list.keep(&shadow.buffer);
+        }
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
@@ -1350,6 +1353,11 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        if p.stages.iter().any(|s| s.shader.draws_sky)
+            && let Some(&sky) = self.targets.first()
+        {
+            crate::ambient::sky_drawn(sky);
+        }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -1597,6 +1605,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TWINS {
+                        // Ours: portable raw-twin indirection table for capped
+                        // view heaps (e.g. NVIDIA's 1,000,000-slot limit).
+                        match self.heap_twins(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads raw twins from a view heap that is not set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -1714,6 +1739,9 @@ impl State {
             Some(s)
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+            if list.first_use(s.buffer.as_raw() as usize) {
+                list.keep(&s.buffer);
+            }
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
@@ -1875,6 +1903,26 @@ impl State {
             }
         }
         true
+    }
+
+    /// The GPU address of the bound view heap's portable raw-twin indirection
+    /// table (`SLOT_TWINS`), keeping its backing upload buffer alive on `list`.
+    fn heap_twins(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.twins_gpu()?;
+        const ONCE: usize = usize::MAX - 0x5d;
+        if list.first_use(ONCE)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     /// For a shader that picks buffers from the view heap by an index it
@@ -2613,12 +2661,23 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
-        // The ray-tracing structure builder's stages run all or none.
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+        // The ray-tracing structure builder's stages run all or none; programs
+        // that activate screen-probe rays only run while the builder does
+        // (Belobug `6986a57`: running `CS_ScreenProbes_ActivateRays` with no
+        // BVH behind it wipes out light, shadows, and reflections).
+        if (crate::pipeline::is_builder(self.pipeline as This)
+            || crate::pipeline::needs_rays(self.pipeline as This))
+            && !crate::pipeline::builder_runs()
+        {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+                let why = if crate::pipeline::needs_rays(self.pipeline as This) {
+                    "activates screen-probe rays while the ray-tracing builder is off"
+                } else {
+                    "a stage of the ray-tracing structure builder, which is off"
+                };
+                crate::pipeline::note_why(why.to_owned());
                 self.list_dropped_roots([x, y, z]);
             }
             return;
@@ -2683,6 +2742,9 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            if role == crate::ambient::Role::Radiance {
+                self.host_heaps = [0, 0];
+            }
         }
     }
 
@@ -3913,6 +3975,16 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on()
+                && self.ambient(list, p, role)
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                if role == crate::ambient::Role::Radiance {
+                    self.host_heaps = [0, 0];
+                }
+            }
         } else {
             self.drew(Some(p));
         }

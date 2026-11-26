@@ -64,6 +64,15 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Draws the sky dome the ambient stand-in can follow
+    /// (`ps_sky_paraboloid_reflection`, Belobug `e48eb83`).
+    #[cfg(windows)]
+    pub(crate) draws_sky: bool,
+    /// Only makes sense when ray-tracing structures are built
+    /// (`CS_ScreenProbes_ActivateRays`, Belobug `6986a57`): running it with
+    /// no BVH behind it wipes out light, shadows, and reflections.
+    #[cfg(windows)]
+    pub(crate) needs_rays: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -116,6 +125,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                draws_sky: stage == "pixel" && crate::ambient::is_sky(bytes),
+                #[cfg(windows)]
+                needs_rays: stage == "compute" && idle_without_rays(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -302,6 +315,29 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+}
+
+/// Whether a compute program only makes sense when the title's ray-tracing
+/// structures are built (`VICTORY_BVH_BUILDER=1`): `CS_ScreenProbes_ActivateRays`
+/// tells the screen probes which rays to trace. On AMD it used to time out in
+/// the driver compiler so it never ran; on NVIDIA it compiles fast and runs
+/// every frame, wiping out light, shadows, and reflections when rays are off
+/// (Belobug `6986a57`). `VICTORY_ACTIVATE_RAYS=1` forces it to run anyway.
+#[cfg(windows)]
+fn idle_without_rays(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Whether `this` is a pipeline whose compute shader activates ray-tracing
+/// screen probe rays and must be skipped while the ray-tracing builder is off.
+#[cfg(windows)]
+pub(crate) fn needs_rays(this: This) -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    if *FORCE.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| s.needs_rays)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.

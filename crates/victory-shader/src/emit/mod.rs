@@ -122,8 +122,10 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_STRIDES_COUNT, SLOT_TWINS, TWIN_BIAS_MASK, TWIN_BIAS_SHIFT, TWIN_IS_CBV, TWIN_IS_UAV, TWIN_SELF_UAV,
+    TWIN_SLOT_MASK, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X,
+    USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, raw_twin_table, raw_views,
+    set_raw_twin_table, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -297,6 +299,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
+    out.extend_from_slice(&shader::raw_twin_table().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
@@ -506,14 +509,14 @@ pub fn emit(
                 }
             }
         }
-        // Off before local waves unless explicitly asked (`VICTORY_WAVE_WIDE=1`):
-        // widening `ptfx_CS_lightAtlas_Sprite` (`2561af9577c47289`, `group=64`)
-        // ahead of local waves caused a 10s TDR GPU hang (commit `e9765a73`).
-        // As a last-resort fallback after `local_waves_any`, widening with
-        // bounded `SpinSync` stays enabled by default (`VICTORY_WAVE_WIDE=0`
-        // disables it) so multi-wave shaders that `local_waves` cannot handle
-        // (`02384a60fda6f2d0`, `2da4beb386509b77`, `369cbe906ea72764`) still
-        // translate cleanly to Wave32 on NVIDIA with zero refusals.
+        // Try exact Wave32 forms and fast `local waves` before branch widening
+        // (`VICTORY_WAVE_WIDE=1` forces widening ahead of approximate local
+        // waves; `VICTORY_WAVE_WIDE=0` disables widening). Material/lighting
+        // waterfall shaders (e.g. 2561af9577c47289) contain 20-90 cross-lane
+        // reads inside nested loops: widening injects nested SpinSync loops
+        // that cause 1s+ GPU stalls / TDRs, whereas per-warp local waves run
+        // the waterfall identically with zero barriers; `wide_fallback` still
+        // catches shaders that genuinely require widened branches.
         let wide_env = std::env::var_os("VICTORY_WAVE_WIDE");
         let wide_before = wide_env.as_deref().is_some_and(|v| v == "1");
         let wide_fallback = wide_env.as_deref().is_none_or(|v| v != "0");

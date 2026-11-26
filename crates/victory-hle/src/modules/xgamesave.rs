@@ -231,7 +231,9 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         };
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            // Do not fail loading the newest valid version if an older folder
+            // is temporarily locked on Windows (Belobug 705a2d0).
+            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
         return Ok(Some(Version {
             dir: version,
