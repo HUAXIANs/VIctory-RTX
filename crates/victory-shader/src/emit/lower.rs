@@ -661,13 +661,16 @@ fn wide_divergent_blocks(st: &Structured) -> Vec<bool> {
 }
 
 /// VGPR values (and wave-uniform masks) that every lane of the console wave holds alike:
-/// written under a wave-uniform guard from scalars, constants, wave-aligned thread-ID bits
-/// (such as `tid_x >> 6` in a 1D or 64-aligned Wave64 group), and such values; or read from
-/// LDS at a wave-uniform address. Fixed-point iteration also covers wave-uniform loop joins.
+/// written in a wave-uniform block (or unguarded from uniform inputs), lane by lane, from
+/// scalars, constants, wave-aligned thread-ID bits (such as `tid_x >> 6` in a 1D or
+/// 64-aligned Wave64 group), and such values; or read from ordered LDS (`ds_read_b32`) at a
+/// wave-uniform address. Fixed-point iteration covers wave-uniform loop joins without ever
+/// treating a divergent `v_cmp` (`cond & EXEC`) as wave-uniform.
 fn lane_uniform(
     p: &Program,
     st: &Structured,
     all: &[bool],
+    ordered_lds: bool,
     stage_io: &crate::native::StageIo,
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
@@ -752,11 +755,15 @@ fn lane_uniform(
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 if let Some(g) = st.guards[b][i] {
-                    if !bool_uniform(g, &same) {
+                    // Only a guarded write inside a wave-uniform block whose guard and
+                    // preserved old register values are all wave-uniform produces a
+                    // wave-uniform result; in divergent blocks lanes outside EXEC keep
+                    // arbitrary prior values.
+                    if !uniform_block[b] || !bool_uniform(g, &same) {
                         continue;
                     }
                     let old_uniform = inst.writes.iter().all(|&(r, _)| match r {
-                        Reg::V(reg) => inst.read(Reg::V(reg)).is_none_or(|old| same.contains(&old)),
+                        Reg::V(reg) => inst.read(Reg::V(reg)).is_some_and(|old| same.contains(&old)),
                         _ => true,
                     });
                     if !old_uniform {
@@ -795,14 +802,18 @@ fn lane_uniform(
                         v.src.clone()
                     }
                     Fields::Ds {
-                        addr: Some(a),
+                        addr: Some(Operand::Vector { reg, dwords: 1 }),
                         gds: false,
                         ..
-                    } if name.starts_with("ds_read")
-                        && !name.contains("swizzle")
-                        && !name.contains("permute") =>
-                    {
-                        vec![*a]
+                    } if ordered_lds && name == "ds_read_b32" => {
+                        if inst.read(Reg::V(*reg)).is_some_and(|a| same.contains(&a)) {
+                            for &(_, w) in &inst.writes {
+                                if same.insert(w) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        continue;
                     }
                     _ => continue,
                 };
@@ -824,6 +835,12 @@ fn lane_uniform(
                     });
                 if alike {
                     for &(_, w) in inst.writes.iter().filter(|w| w.0 != Reg::Scc) {
+                        // On RDNA, `v_cmp_*` ANDs its mask with `EXEC`: inside a
+                        // divergent block that mask is NOT wave-uniform even when
+                        // both operands are uniform.
+                        if is_mask(w) && !uniform_block[b] {
+                            continue;
+                        }
                         if same.insert(w) {
                             changed = true;
                         }
@@ -2048,7 +2065,7 @@ impl<'a> Lower<'a> {
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
-                    lane_uniform(p, x.st, all, &x.native.io)
+                    lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &x.native.io)
                 }
                 _ => HashSet::new(),
             },
@@ -4747,7 +4764,7 @@ impl<'a> Lower<'a> {
         let p_alive = self.s.m.bin(spin_loop, Bin::Xor, p_dead, tru);
         let done_ok = self.s.m.bin(spin_loop, Bin::And, arrived, p_alive);
         let n_next = self.s.m.bin(spin_loop, Bin::Add, n_phi, one);
-        let cap = self.s.m.i32(1 << 12);
+        let cap = self.s.m.i32(1 << 16);
         let timed_out = self.s.m.cmp(spin_loop, pred::IUGE, n_phi, cap);
         let done_or_dead = self.s.m.bin(spin_loop, Bin::Or, done_ok, p_dead);
         let exit_loop = self.s.m.bin(spin_loop, Bin::Or, done_or_dead, timed_out);

@@ -215,7 +215,7 @@ impl StridesTable {
     fn vram_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !cfg!(test)
-            && *ON.get_or_init(|| std::env::var_os("VICTORY_STRIDES_VRAM").is_none_or(|v| v != "0"))
+            && *ON.get_or_init(|| std::env::var_os("VICTORY_STRIDES_VRAM").is_some_and(|v| v == "1"))
     }
 
     fn write_dword(&self, dword: usize, value: u32) {
@@ -1457,14 +1457,20 @@ fn view_home(
         return shadow;
     }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
-    // On capped heaps (NVIDIA portable twin table), +4/+8/+12 byte offsets are
-    // handled directly in `SLOT_TWINS` via the 4-bit byte bias with zero copies.
-    // Only rare non-4-byte offsets (odd R8/R16 typed views) need an aligned
-    // `exact` copy so every raw twin starts on a legal 4-byte boundary.
-    let need_raw_align = victory_shader::emit::raw_twin_table() != 0
-        && !offset.is_multiple_of(4)
-        && len > 0
-        && len <= 4 << 20;
+    let need_raw_align = if victory_shader::emit::raw_twin_table() != 0 {
+        // On capped heaps with portable twin table (`VICTORY_RAW_TWIN_TABLE=1`),
+        // +4/+8/+12 byte offsets use the 4-bit bias; only odd non-4-byte offsets
+        // need an aligned `exact` copy.
+        !offset.is_multiple_of(4) && len > 0 && len <= 4 << 20
+    } else if victory_shader::emit::raw_views() == 0 {
+        // Without raw twins (NVIDIA 1,000,000-slot capped heaps), structured
+        // views must start on a 16-byte boundary so `raw_window` converts them
+        // in-place to `R32_TYPELESS | RAW` (NVIDIA returns zeros for raw loads
+        // through structured descriptors).
+        stride > 0 && !offset.is_multiple_of(16) && len > 0 && len <= 4 << 20
+    } else {
+        false
+    };
     if !off_elements(offset, stride, raw, element) && !need_raw_align {
         return shadow;
     }
@@ -1646,7 +1652,14 @@ pub(crate) fn probe_view_limit() {
         };
         let direct_twins = raw_twins() && fits(2 * RAW_TWINS);
         let uncapped = direct_twins || fits(UNCAPPED_VIEWS);
-        let portable_twins = !uncapped && raw_twins();
+        // On capped 1,000,000-slot heaps (NVIDIA), default to direct in-place
+        // `raw_window` + aligned `view_home` with full `2^18` dynamic slots
+        // (matching `cool_fox` / `victory-fork` on RTX 50-series) and zero
+        // `SLOT_TWINS` / `TwinPool` indirection. `VICTORY_RAW_TWIN_TABLE=1`
+        // opts into the compact twin-table path for explicit testing.
+        let portable_twins = !uncapped
+            && raw_twins()
+            && std::env::var_os("VICTORY_RAW_TWIN_TABLE").is_some_and(|v| v == "1");
         if direct_twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         } else if portable_twins {
@@ -3649,6 +3662,8 @@ impl HostHeap {
         self.put(index);
         if self.twin_table != 0 && !need_raw {
             self.twin_made(index, TwinKind::CbvOnly);
+            self.set_addr_entry(index, 0);
+            self.write_stride(index, 0);
             self.keep(index, holds.then(|| buffer.clone()));
             return;
         }
@@ -6493,6 +6508,17 @@ mod tests {
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+
+        // Recycled dynamic CBV slots (`need_raw = false`) must clear stale
+        // `SLOT_STRIDES` bits so picked `s_buffer_load` never takes the raw branch.
+        if let Some(h) = host()
+            && let Some((buf, _)) = h.shared_buffer(4096)
+        {
+            // SAFETY: live buffer.
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            heap.constant_at_raw(s0 + 3, &buf, gpu, 256, false);
+            assert_eq!(read_stride(s0 + 3), 0);
+        }
     }
 }
 

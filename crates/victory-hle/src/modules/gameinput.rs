@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -61,24 +61,66 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+/// Whether the host cursor is currently captured for PC mouse-look camera
+/// rotation (queried by `lifecycle::window_proc` on `WM_SETCURSOR`).
+static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mouse_captured() -> bool {
+    MOUSE_CAPTURED.load(Ordering::Acquire)
+}
+
+/// PC keyboard + mouse stand-in gamepad mapping (virtual key, button).
+/// Movement: `W/A/S/D` (Left Stick); Camera: Mouse Move when captured (plus
+/// `I/J/K/L` fallback); Triggers: `LMB` = RT, `RMB` / `Z` = LT.
+const FALLBACK_BUTTONS: [(u8, u32); 20] = [
+    (0x1B, MENU),           // Esc = Pause / Menu
+    (b'V', VIEW),           // V = Change Camera / View
+    (0x0D, A),              // Enter = Confirm / A
+    (0xA0, A),              // Left Shift = Sprint / A
+    (0x08, B),              // Backspace = Cancel / B
+    (b'R', B),              // R = Reload / Melee / B
+    (0x20, X),              // Space = Jump / Climb / Handbrake / X
+    (b'X', X),              // X = X
+    (b'F', Y),              // F = Enter / Exit Vehicle / Y
+    (b'Y', Y),              // Y = Y
+    (0x26, UP),             // Up Arrow = D-Pad Up (Phone)
+    (0x28, DOWN),           // Down Arrow = D-Pad Down
+    (0x25, LEFT),           // Left Arrow = D-Pad Left
+    (0x27, RIGHT),          // Right Arrow = D-Pad Right
+    (b'E', RIGHT),          // E = Context Interact (D-Pad Right)
+    (0x09, LEFT_SHOULDER),  // Tab = Weapon Wheel / LB
+    (b'Q', RIGHT_SHOULDER), // Q = Cover / RB
+    (0xA2, LEFT_STICK),     // Left Ctrl = Crouch / Stealth / Horn (L3)
+    (b'C', RIGHT_STICK),    // C = Look Behind (R3)
+    (b'H', RIGHT_STICK),    // H = R3 fallback
 ];
+
+/// Mouse-look camera and mouse-button state sampled on each input poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    right_x: f32,
+    right_y: f32,
+    left_button: bool,
+    right_button: bool,
+}
+
+/// Converts smoothed mouse velocity `(vx, vy)` (in pixels per poll tick) into
+/// a deadzone-compensated right-stick vector `(right_x, right_y)` in `[-1, 1]`.
+fn mouse_velocity_to_stick(vx: f32, vy: f32, sensitivity: f32, invert_y: bool) -> (f32, f32) {
+    const DEADZONE: f32 = 0.16;
+    const FULL_DEFLECTION_PX: f32 = 28.0;
+    let mag = vx.hypot(vy);
+    if mag < 0.15 || !mag.is_finite() {
+        return (0.0, 0.0);
+    }
+    let sens = sensitivity.clamp(0.1, 10.0);
+    let norm = (mag * sens / FULL_DEFLECTION_PX).min(1.0);
+    let out = (DEADZONE + (1.0 - DEADZONE) * norm.powf(0.85)).min(1.0);
+    let sx = (vx / mag) * out;
+    let sy_dir = if invert_y { vy } else { -vy };
+    let sy = (sy_dir / mag) * out;
+    (sx, sy)
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -111,11 +153,15 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Mouse-look camera velocity and primary mouse buttons (when captured).
+    fn mouse(&mut self) -> MouseState {
+        MouseState::default()
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], mouse: MouseState) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -123,17 +169,20 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+    let kb_rx = on(b'L') - on(b'J');
+    let kb_ry = on(b'I') - on(b'K');
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        left_trigger: if mouse.right_button { 1.0 } else { on(b'Z') },
+        right_trigger: if mouse.left_button { 1.0 } else { 0.0 },
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        right_x: further(kb_rx, mouse.right_x),
+        right_y: further(kb_ry, mouse.right_y),
     }
 }
 
@@ -430,12 +479,14 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            let mouse = source.mouse();
+            (pads, keys, mouse)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -481,11 +532,12 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: MouseState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(fallback(&keys, mouse), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +546,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, mouse)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1119,9 +1171,12 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F1, VK_LBUTTON, VK_LMENU,
+        VK_MBUTTON, VK_RBUTTON, VK_RMENU,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1132,7 +1187,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        ClipCursor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        SetCursorPos,
     };
 
     use super::*;
@@ -1174,9 +1230,195 @@ mod host {
         }
     }
 
+    fn mouse_look_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_MOUSE_LOOK").is_none_or(|v| v != "0"))
+    }
+
+    fn mouse_sensitivity() -> f32 {
+        static SENS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        *SENS.get_or_init(|| {
+            std::env::var("VICTORY_MOUSE_SENS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0)
+        })
+    }
+
+    fn mouse_invert_y() -> bool {
+        static INV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *INV.get_or_init(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"))
+    }
+
+    #[derive(Default)]
+    struct MouseLook {
+        captured: bool,
+        prev_toggle: bool,
+        prev_lmb: bool,
+        suppress_lmb: bool,
+        vx: f32,
+        vy: f32,
+    }
+
+    impl MouseLook {
+        fn release(&mut self) {
+            if self.captured {
+                // SAFETY: `NULL` releases any active cursor clip rectangle.
+                unsafe { ClipCursor(std::ptr::null()) };
+                self.captured = false;
+                MOUSE_CAPTURED.store(false, Ordering::Release);
+            }
+            self.vx = 0.0;
+            self.vy = 0.0;
+            self.suppress_lmb = false;
+        }
+
+        fn client_rect_screen(hwnd: HWND) -> Option<RECT> {
+            let mut client = RECT::default();
+            // SAFETY: valid output struct for a live window handle.
+            if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+                return None;
+            }
+            if client.right <= client.left || client.bottom <= client.top {
+                return None;
+            }
+            let mut tl = POINT {
+                x: client.left,
+                y: client.top,
+            };
+            let mut br = POINT {
+                x: client.right,
+                y: client.bottom,
+            };
+            // SAFETY: converts window client corners to screen coordinates.
+            unsafe {
+                if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+                    return None;
+                }
+            }
+            Some(RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            })
+        }
+
+        fn engage(&mut self, rect: &RECT) {
+            let cx = (rect.left + rect.right) / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            // SAFETY: clips cursor to our focused client area and recenters it.
+            unsafe {
+                ClipCursor(rect);
+                SetCursorPos(cx, cy);
+            }
+            self.captured = true;
+            self.vx = 0.0;
+            self.vy = 0.0;
+            MOUSE_CAPTURED.store(true, Ordering::Release);
+        }
+
+        fn poll(&mut self) -> MouseState {
+            if !mouse_look_enabled() {
+                self.release();
+                return MouseState::default();
+            }
+            let Some(hwnd) = foreground_ours() else {
+                self.release();
+                self.prev_toggle = false;
+                self.prev_lmb = false;
+                return MouseState::default();
+            };
+            // SAFETY: plain async key state queries.
+            let (toggle_down, lmb_down, rmb_down) = unsafe {
+                let toggle = GetAsyncKeyState(i32::from(VK_F1)) < 0
+                    || GetAsyncKeyState(i32::from(VK_LMENU)) < 0
+                    || GetAsyncKeyState(i32::from(VK_RMENU)) < 0
+                    || GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0;
+                let lmb = GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0;
+                let rmb = GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0;
+                (toggle, lmb, rmb)
+            };
+            let toggle_edge = toggle_down && !self.prev_toggle;
+            self.prev_toggle = toggle_down;
+            let lmb_edge = lmb_down && !self.prev_lmb;
+            self.prev_lmb = lmb_down;
+            if !lmb_down {
+                self.suppress_lmb = false;
+            }
+            let Some(rect) = Self::client_rect_screen(hwnd) else {
+                self.release();
+                return MouseState::default();
+            };
+            if toggle_edge {
+                if self.captured {
+                    self.release();
+                    return MouseState::default();
+                } else {
+                    self.engage(&rect);
+                    return MouseState::default();
+                }
+            }
+            if !self.captured {
+                if lmb_edge {
+                    let mut pt = POINT::default();
+                    // SAFETY: plain cursor query.
+                    if unsafe { GetCursorPos(&mut pt) } != 0
+                        && pt.x >= rect.left
+                        && pt.x < rect.right
+                        && pt.y >= rect.top
+                        && pt.y < rect.bottom
+                    {
+                        self.engage(&rect);
+                        self.suppress_lmb = true;
+                    }
+                }
+                return MouseState::default();
+            }
+            let cx = (rect.left + rect.right) / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            let mut pt = POINT::default();
+            // SAFETY: keeps cursor clipped inside client rect and reads delta from center.
+            let got = unsafe {
+                ClipCursor(&rect);
+                GetCursorPos(&mut pt) != 0
+            };
+            let (dx, dy) = if got {
+                let dx = (pt.x - cx) as f32;
+                let dy = (pt.y - cy) as f32;
+                if pt.x != cx || pt.y != cy {
+                    // SAFETY: recenters cursor to the middle of our focused client rect.
+                    unsafe { SetCursorPos(cx, cy) };
+                }
+                (dx, dy)
+            } else {
+                (0.0, 0.0)
+            };
+            // Exponential smoothing bridges 8 ms poll ticks to 25-60 FPS game reads.
+            self.vx = self.vx * 0.50 + dx;
+            self.vy = self.vy * 0.50 + dy;
+            if self.vx.abs() < 0.05 {
+                self.vx = 0.0;
+            }
+            if self.vy.abs() < 0.05 {
+                self.vy = 0.0;
+            }
+            let (right_x, right_y) =
+                mouse_velocity_to_stick(self.vx, self.vy, mouse_sensitivity(), mouse_invert_y());
+            MouseState {
+                right_x,
+                right_y,
+                left_button: lmb_down && !self.suppress_lmb,
+                right_button: rmb_down,
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        mouse: MouseLook,
     }
 
     impl Source for Host {
@@ -1231,6 +1473,10 @@ mod host {
                 .collect()
         }
 
+        fn mouse(&mut self) -> MouseState {
+            self.mouse.poll()
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1282,14 +1528,23 @@ mod host {
             .collect()
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    /// Returns the foreground window handle when it belongs to our process.
+    fn foreground_ours() -> Option<HWND> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            GetWindowThreadProcessId(hwnd, &mut process);
+            (process == GetCurrentProcessId()).then_some(hwnd)
         }
+    }
+
+    /// The foreground window is one of ours (the title's or our fallback).
+    fn focused() -> bool {
+        foreground_ours().is_some()
     }
 
     #[test]
@@ -1329,6 +1584,7 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: MouseState,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1341,6 +1597,10 @@ mod tests {
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
         }
+        fn mouse(&mut self) -> MouseState {
+            self.0.lock().unwrap().mouse
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
@@ -1543,24 +1803,30 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(0x20), key(b'F')];
         host.lock().unwrap().keys = keys.clone();
+        host.lock().unwrap().mouse = MouseState {
+            right_x: 0.0,
+            right_y: 0.0,
+            left_button: true,
+            right_button: false,
+        };
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
         let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
         let state =
             slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
-        assert_eq!(count(r), 4);
+        assert_eq!(count(r), 5);
         let mut got = [KeyState::default(); 8];
-        assert_eq!(state(r, 8, got.as_mut_ptr()), 4);
-        assert_eq!(got[..4], keys[..]);
+        assert_eq!(state(r, 8, got.as_mut_ptr()), 5);
+        assert_eq!(got[..5], keys[..]);
         release(r);
 
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A,
+                buttons: A | X | Y,
                 left_y: 1.0,
                 right_x: 1.0,
                 right_trigger: 1.0,
@@ -1570,6 +1836,41 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn mouse_look_drives_camera_stick_and_triggers() {
+        // Tiny sub-threshold noise stays centered; real motion clears deadzone
+        // with standard non-inverted Y (mouse down => stick down / negative).
+        assert_eq!(mouse_velocity_to_stick(0.0, 0.0, 1.0, false), (0.0, 0.0));
+        assert_eq!(mouse_velocity_to_stick(0.05, -0.05, 1.0, false), (0.0, 0.0));
+        let (rx, ry) = mouse_velocity_to_stick(14.0, 0.0, 1.0, false);
+        assert!(rx > 0.5 && rx <= 1.0 && ry.abs() < 1e-6);
+        let (rx_d, ry_d) = mouse_velocity_to_stick(0.0, 14.0, 1.0, false);
+        assert!(rx_d.abs() < 1e-6 && ry_d < -0.5);
+        let (_, ry_inv) = mouse_velocity_to_stick(0.0, 14.0, 1.0, true);
+        assert!(ry_inv > 0.5);
+
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = MouseState {
+            right_x: 0.75,
+            right_y: -0.4,
+            left_button: true,
+            right_button: true,
+        };
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(
+            pad(r),
+            PadState {
+                left_trigger: 1.0,
+                right_trigger: 1.0,
+                right_x: 0.75,
+                right_y: -0.4,
+                ..Default::default()
+            }
+        );
+        release(r);
     }
 
     #[test]

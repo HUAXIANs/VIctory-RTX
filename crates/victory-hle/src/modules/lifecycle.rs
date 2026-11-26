@@ -261,6 +261,16 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // Hide the host cursor inside the game client area while mouse-look is
+    // captured (must run on the window's UI thread for Win32 cursor ownership).
+    if message == wm::WM_SETCURSOR
+        && (lparam as usize & 0xFFFF) == wm::HTCLIENT as usize
+        && super::gameinput::mouse_captured()
+    {
+        // SAFETY: clears the cursor for this WM_SETCURSOR notification.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
