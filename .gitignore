@@ -81,3 +81,11 @@ Thumbs.db
 game-folder.txt
 /runs/
 /run.log
+
+# Local run logs and profiles
+/run-*.log
+/prof-*.txt
+
+# Local NVIDIA Streamline / AMD FidelityFX runtime SDK DLLs (user-supplied at runtime)
+/nvidia-sdk/
+/amd-sdk/

@@ -69,10 +69,9 @@ impl Lower<'_> {
                 return Err("a wave reduction where not every lane runs");
             }
             let (rl, rh) = self.split_double(r);
-            let ir_b = self.cur_ir;
-            let (lower_lo, upper_lo, c) = self.exchange_halves(self.cur, rl, ir_b);
-            let (lower_hi, upper_hi, c) = self.exchange_halves(c, rh, ir_b);
-            self.cur = c;
+            let c = self.cur;
+            let (lower_lo, upper_lo) = self.exchange_halves(c, rl);
+            let (lower_hi, upper_hi) = self.exchange_halves(c, rh);
             let lower = self.make_double(lower_lo, lower_hi);
             let upper = self.make_double(upper_lo, upper_hi);
             self.s.m.bin(self.cur, Bin::Add, lower, upper)

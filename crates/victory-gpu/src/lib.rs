@@ -34,6 +34,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+mod external;
 pub mod fence;
 pub mod frame;
 pub mod chunks; // (fox port A) F21 arena chunk meter (VICTORY_CHUNK_METER)
@@ -57,6 +59,8 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+#[cfg(windows)]
+pub mod streamline;
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -95,6 +99,10 @@ mod stalecheck;
 mod nanmeter;
 #[cfg(windows)]
 mod tiles;
+// From Neptune/our fps fork (`VICTORY_TILED`): the tiled card image of the title's private
+// graphics memory (pub: `victory-hle` xmem tells it the reservations).
+#[cfg(windows)]
+pub mod tiled;
 pub mod signature;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]

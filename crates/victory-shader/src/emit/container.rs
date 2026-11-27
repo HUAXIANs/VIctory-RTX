@@ -606,17 +606,10 @@ mod tests {
             wave_size: None,
         });
         recovered[1].interp = 2;
-        super::super::signature_interpolation(&psv, crate::native::HwStage::Vs, false, &mut recovered).unwrap();
+        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
         assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-        assert!(
-            super::super::signature_interpolation(
-                &psv[..psv.len() - 1],
-                crate::native::HwStage::Vs,
-                false,
-                &mut recovered,
-            )
-            .is_err()
-        );
+        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
+            .is_err());
     }
 
     #[test]

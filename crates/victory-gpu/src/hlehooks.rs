@@ -47,15 +47,12 @@ mod tests {
         fn f(_: usize, len: usize) {
             GOT.fetch_add(len as u64, Relaxed);
         }
-        let was_empty = UNMAPPED.get().is_none();
         on_title_memory_unmapped(f);
         let before = UNMAPPED_SEEN[1].load(Relaxed);
         title_memory_unmapped(0x1000_0000, 0x1_0000);
         title_memory_unmapped(0x1000_0000, 0);
         assert_eq!(UNMAPPED_SEEN[1].load(Relaxed) - before, 0x1_0000);
-        if was_empty {
-            assert!(GOT.load(Relaxed) >= 0x1_0000);
-        }
+        assert!(GOT.load(Relaxed) >= 0x1_0000);
     }
 }
 

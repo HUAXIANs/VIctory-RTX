@@ -150,6 +150,7 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+ 
 /// (fxceless a35c557) The formats of what a draw draws into, as the host has them: the
 /// eight render targets (0 where there is none), then depth (0 for none).
 pub(crate) type TargetFormats = [u32; 9];
@@ -178,14 +179,6 @@ pub(crate) fn formats_for(declared: &TargetFormats, bound: &TargetFormats) -> Ta
 }
 
 impl GraphicsState {
-    #[cfg(test)]
-    pub(crate) fn declaring(format: i32) -> Self {
-        let mut g = Self::default();
-        g.targets.NumRenderTargets = 1;
-        g.targets.RTFormats[0] = DXGI_FORMAT(format);
-        g
-    }
-
     /// (fxceless a35c557) The formats the state declares ([`TargetFormats`]): nothing past
     /// its count of render targets.
     pub(crate) fn formats(&self) -> TargetFormats {
@@ -234,7 +227,9 @@ impl GraphicsState {
             samples: self.samples,
         }
     }
+}
 
+impl GraphicsState {
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -558,10 +553,10 @@ impl HostPipeline {
         if compute.is_none()
             && shaders
                 .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "geometry" | "pixel" | "mesh"))
+                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
         {
             return refuse(
-                "only vertex, geometry, mesh, pixel and compute stages are translated",
+                "only vertex, mesh, pixel and compute stages are translated",
                 shaders,
             );
         }
@@ -575,9 +570,6 @@ impl HostPipeline {
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            if mesh.is_none() {
-                stages.extend(find("geometry").map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
-            }
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
@@ -589,7 +581,18 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        // Older runtimes may not recognize OPTIONS19; that means no support.
+        let aniso_point_mip_supported = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool();
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -651,8 +654,6 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
-                            || slot == victory_shader::emit::SLOT_TWINS
-                            || slot == victory_shader::emit::SLOT_ADDRS
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
@@ -797,30 +798,6 @@ impl HostPipeline {
         };
         let state = g.describe();
         if mesh.is_some() {
-            // Link mesh + optional pixel stage to strip vertex outputs the pixel shader
-            // never reads (or all arbitrary outputs on depth/shadow-only pipelines with no PS).
-            let ms_shader = stages[0].0;
-            let ps_shader = stages.get(1).map(|(s, _)| *s);
-            let linked = crate::shader_cache::linked_mesh(
-                &ms_shader.container,
-                &ms_shader.translated()?.host,
-                ps_shader.and_then(|p| p.translated().map(|t| (&p.container[..], &t.host))),
-            );
-            let (ms_bc, ps_bc) = match &linked {
-                Some((lms, lps)) => (
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: lms.dxil.as_ptr().cast(),
-                        BytecodeLength: lms.dxil.len(),
-                    },
-                    lps.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |p| {
-                        D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: p.dxil.as_ptr().cast(),
-                            BytecodeLength: p.dxil.len(),
-                        }
-                    }),
-                ),
-                None => (code(0), code(1)),
-            };
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
@@ -828,10 +805,10 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&ms_bc), &code_bytes(&ps_bc)],
+                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, ms_bc, ps_bc, g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -859,23 +836,10 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let stage_code = |name: &str| {
-            stages
-                .iter()
-                .find(|(s, _)| s.stage == name)
-                .and_then(|(s, _)| s.translated())
-                .map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                })
-        };
-        let vs_code = stage_code("vertex");
-        let title_gs = stage_code("geometry");
-        let ps_code = stage_code("pixel");
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES && title_gs.BytecodeLength == 0 {
-            let ps = find("pixel").and_then(|s| s.translated());
-            let vs = &find("vertex")?.translated()?.host.dxil;
+        if g.topology.0 == RECTANGLES {
+            let ps = stages.get(1).and_then(|(s, _)| s.translated());
+            let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
@@ -884,18 +848,14 @@ impl HostPipeline {
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: vs_code,
-            PS: ps_code,
-            GS: if title_gs.BytecodeLength > 0 {
-                title_gs
-            } else {
-                rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: gs.as_ptr().cast(),
-                        BytecodeLength: gs.len(),
-                    }
-                })
-            },
+            VS: code(0),
+            PS: code(1),
+            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: gs.as_ptr().cast(),
+                    BytecodeLength: gs.len(),
+                }
+            }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -919,30 +879,19 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| {
-            if title_gs.BytecodeLength > 0 {
-                super::library::name(
-                    "graphics geometry",
-                    &root_blob,
-                    &[&code_bytes(&vs_code), &code_bytes(&title_gs), &code_bytes(&ps_code)],
-                    &state,
-                )
-            } else {
-                match gs {
-                    Some(gs) => super::library::name(
-                        "graphics rectangles",
-                        &root_blob,
-                        &[&code_bytes(&vs_code), &code_bytes(&ps_code), &gs[..]],
-                        &state,
-                    ),
-                    None => super::library::name(
-                        "graphics",
-                        &root_blob,
-                        &[&code_bytes(&vs_code), &code_bytes(&ps_code)],
-                        &state,
-                    ),
-                }
-            }
+        let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::library::name(
+                "graphics rectangles",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
+            None => super::library::name(
+                "graphics",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &state,
+            ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1254,6 +1203,7 @@ mod tests {
 
     use super::*;
 
+ 
     /// (fxceless a35c557) A draw needs another host pipeline only for a bound view whose
     /// format its pipeline does not name for that slot.
     #[test]

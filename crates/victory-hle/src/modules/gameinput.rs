@@ -126,37 +126,43 @@ fn take_mouse_wheel() -> i32 {
     RAW_MOUSE_WHEEL.swap(0, Ordering::AcqRel)
 }
 
-/// PC keyboard + mouse stand-in gamepad mapping (virtual key, button).
-/// Movement: `W/A/S/D` (unit-circle normalized Left Stick; `CapsLock` toggles
-/// walk speed); Camera: Raw Input Mouse Move when captured (`F1`/`Right Alt`
-/// toggles lock, `I/J/K/L` fallback); `F2` toggles Drive Mode (`W`=RT gas,
-/// `S`=LT brake/reverse, `Space`=RB handbrake, `LMB`=LB drive-by).
-const FALLBACK_BUTTONS: [(u8, u32); 25] = [
-    (0x1B, MENU),           // Esc = Pause / Menu
-    (b'M', MENU),           // M = Map / Menu
-    (b'P', MENU),           // P = Pause / Menu
-    (b'V', VIEW),           // V = Change Camera / View
-    (0x0D, A),              // Enter = Confirm / A
-    (0xA0, A),              // Left Shift = Sprint / A
-    (0x08, B),              // Backspace = Cancel / B
-    (b'R', B),              // R = Reload / Melee / B
-    (0x20, X),              // Space = Jump / Climb / X (RB handbrake in Drive Mode)
-    (b'X', X),              // X = X
-    (b'F', Y),              // F = Enter / Exit Vehicle / Y
-    (b'Y', Y),              // Y = Y
-    (0x26, UP),             // Up Arrow = D-Pad Up (Phone)
-    (b'T', UP),             // T = Phone / D-Pad Up
-    (0x28, DOWN),           // Down Arrow = D-Pad Down
-    (0xA4, DOWN),           // Left Alt = Character Switch / Minimap Expand (D-Pad Down)
-    (0x25, LEFT),           // Left Arrow = D-Pad Left
-    (b'G', LEFT),           // G = Quick Throw / Radio (D-Pad Left)
-    (0x27, RIGHT),          // Right Arrow = D-Pad Right
-    (b'E', RIGHT),          // E = Context Interact / Headlights (D-Pad Right)
-    (0x09, LEFT_SHOULDER),  // Tab = Weapon Wheel / LB
-    (b'Q', RIGHT_SHOULDER), // Q = Cover / RB (D-Pad Left in Drive Mode)
-    (0xA2, LEFT_STICK),     // Left Ctrl = Crouch / Stealth / Horn (L3)
-    (b'C', RIGHT_STICK),    // C = Look Behind (R3)
-    (b'H', RIGHT_STICK),    // H = R3 fallback
+/// Complete PC GTA keyboard + mouse stand-in gamepad mapping (virtual key, button).
+/// Follows authentic PC GTA muscle memory (no Xbox-letter holdovers like `Y=Y` or `Z=LT`):
+/// Movement: `W/A/S/D` (unit-circle normalized Left Stick; `CapsLock` edge-toggles
+/// walk speed starting off); Camera: Raw Input Mouse Move when captured (`F4`/
+/// `Right Alt` toggles lock, `I/J/K/L` fallback); `F2` toggles Drive Mode
+/// (`W`=RT gas, `S`=LT brake/reverse, `Space`=RB handbrake, `LMB`=LB drive-by,
+/// `Q`=D-Left radio, `E`=L3 horn + D-Right, `X`=Duck in Vehicle).
+const FALLBACK_BUTTONS: [(u8, u32); 29] = [
+    (0x1B, MENU),                     // Esc = Pause / Menu
+    (b'M', MENU),                     // M = Map / Menu
+    (b'P', MENU),                     // P = Pause / Menu
+    (b'V', VIEW),                     // V = Change Camera / Interaction Menu (View)
+    (0x0D, A),                        // Enter = Menu Confirm (A)
+    (0xA0, A),                        // Left Shift = Sprint / Run (A)
+    (0xA1, A),                        // Right Shift = Sprint / Run (A)
+    (0x08, B),                        // Backspace = Menu Back (B)
+    (b'R', B),                        // R = Reload / Melee (B)
+    (0x20, X),                        // Space = Jump / Climb (X; RB handbrake in Drive Mode)
+    (b'F', Y),                        // F = Enter / Exit Vehicle / Secondary Interact (Y)
+    (0x26, UP),                       // Up Arrow = Phone / Menu Up (D-Pad Up)
+    (b'T', UP),                       // T = Phone (D-Pad Up)
+    (0x28, DOWN),                     // Down Arrow = Menu Down (D-Pad Down)
+    (0xA4, DOWN),                     // Left Alt = Character Switch (D-Pad Down)
+    (b'Z', DOWN),                     // Z = Expand Minimap / HUD Info (D-Pad Down)
+    (0x25, LEFT),                     // Left Arrow = Menu Left (D-Pad Left)
+    (b'G', LEFT),                     // G = Quick Throw / Radio (D-Pad Left)
+    (0x27, RIGHT),                    // Right Arrow = Menu Right (D-Pad Right)
+    (b'E', RIGHT),                    // E = Context Interact (D-Pad Right; also L3 horn in Drive Mode)
+    (b'H', RIGHT),                    // H = Headlights / Roof (D-Pad Right)
+    (0x09, LEFT_SHOULDER),            // Tab = Weapon Wheel / Prev Menu Tab (LB)
+    (0xDB, LEFT_SHOULDER),            // [ = Prev Menu Tab (LB)
+    (b'Q', RIGHT_SHOULDER),           // Q = Take Cover / Next Menu Tab (RB; D-Pad Left in Drive Mode)
+    (0xDD, RIGHT_SHOULDER),           // ] = Next Menu Tab (RB)
+    (0xA2, LEFT_STICK),               // Left Ctrl = Crouch / Stealth / Horn (L3)
+    (0xA3, LEFT_STICK),               // Right Ctrl = Crouch / Stealth / Horn (L3)
+    (b'C', RIGHT_STICK),              // C = Look Behind (R3)
+    (b'B', LEFT_STICK | RIGHT_STICK), // B = Special Ability (L3 + R3)
 ];
 
 /// Mouse-look camera, mouse buttons, wheel pulse, and PC input modifiers
@@ -308,15 +314,21 @@ fn fallback(keys: &[KeyState], mouse: MouseLookState) -> PadState {
         if on(0x20) != 0.0 {
             buttons |= RIGHT_SHOULDER; // Space = Handbrake (RB)
         }
+        if on(b'X') != 0.0 {
+            buttons |= X; // X = Duck in Vehicle (PC GTA standard)
+        }
         if on(b'Q') != 0.0 {
             buttons |= LEFT; // Q = Radio station (D-Left)
+        }
+        if on(b'E') != 0.0 {
+            buttons |= LEFT_STICK; // E = Vehicle Horn (L3) in Drive Mode
         }
         if mouse.left_button {
             buttons |= LEFT_SHOULDER; // LMB = Drive-by shoot (LB)
         }
         let lx = on(b'D') - on(b'A');
-        let lt = if on(b'S') != 0.0 || mouse.right_button || on(b'Z') != 0.0 { 1.0 } else { 0.0 };
-        let rt = on(b'W');
+        let lt = if on(b'S') != 0.0 || mouse.right_button || on(0xBD) != 0.0 { 1.0 } else { 0.0 };
+        let rt = if on(b'W') != 0.0 || on(0xBB) != 0.0 { 1.0 } else { 0.0 };
         (lx, 0.0, lt, rt)
     } else {
         let mut lx: f32 = on(b'D') - on(b'A');
@@ -332,8 +344,8 @@ fn fallback(keys: &[KeyState], mouse: MouseLookState) -> PadState {
             lx *= 0.45;
             ly *= 0.45;
         }
-        let lt = if mouse.right_button { 1.0 } else { on(b'Z') };
-        let rt = if mouse.left_button { 1.0 } else { 0.0 };
+        let lt = if mouse.right_button || on(0xBD) != 0.0 { 1.0 } else { 0.0 };
+        let rt = if mouse.left_button || on(0xBB) != 0.0 { 1.0 } else { 0.0 };
         (lx, ly, lt, rt)
     };
 
@@ -1762,8 +1774,8 @@ mod host {
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_CAPITAL, VK_F1,
-        VK_F2, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RMENU, VK_XBUTTON1, VK_XBUTTON2,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_CAPITAL, VK_F1, VK_F2, VK_F3,
+        VK_F4, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RMENU, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1847,9 +1859,11 @@ mod host {
     struct MouseLook {
         captured: bool,
         user_unlocked: bool,
+        walk_mode: bool,
         skip_cursor_ticks: u8,
         prev_toggle: bool,
         prev_drive_toggle: bool,
+        prev_walk_toggle: bool,
         prev_lmb: bool,
         suppress_lmb: bool,
         vx: f32,
@@ -1948,17 +1962,17 @@ mod host {
                 return MouseLookState::default();
             };
             // SAFETY: plain async key state queries.
-            let (toggle_down, drive_down, lmb_down, rmb_down, mmb_down, xb1_down, xb2_down, walk_mode) = unsafe {
-                let toggle = GetAsyncKeyState(i32::from(VK_F1)) < 0
+            let (toggle_down, drive_down, walk_down, lmb_down, rmb_down, mmb_down, xb1_down, xb2_down) = unsafe {
+                let toggle = GetAsyncKeyState(i32::from(VK_F4)) < 0
                     || GetAsyncKeyState(i32::from(VK_RMENU)) < 0;
                 let drive = GetAsyncKeyState(i32::from(VK_F2)) < 0;
+                let caps = GetAsyncKeyState(i32::from(VK_CAPITAL)) < 0;
                 let lmb = GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0;
                 let rmb = GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0;
                 let mmb = GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0;
                 let xb1 = GetAsyncKeyState(i32::from(VK_XBUTTON1)) < 0;
                 let xb2 = GetAsyncKeyState(i32::from(VK_XBUTTON2)) < 0;
-                let caps = (GetKeyState(i32::from(VK_CAPITAL)) & 1) != 0;
-                (toggle, drive, lmb, rmb, mmb, xb1, xb2, caps)
+                (toggle, drive, caps, lmb, rmb, mmb, xb1, xb2)
             };
             let drive_edge = drive_down && !self.prev_drive_toggle;
             self.prev_drive_toggle = drive_down;
@@ -1967,6 +1981,13 @@ mod host {
                 DRIVE_MODE.store(next, Ordering::Release);
                 tracing::info!(drive_mode = next, "PC input mode toggled (F2)");
             }
+            let walk_edge = walk_down && !self.prev_walk_toggle;
+            self.prev_walk_toggle = walk_down;
+            if walk_edge {
+                self.walk_mode = !self.walk_mode;
+                tracing::info!(walk_mode = self.walk_mode, "PC walk toggle (CapsLock)");
+            }
+            let walk_mode = self.walk_mode;
             let drive_mode = DRIVE_MODE.load(Ordering::Acquire);
 
             let wheel = take_mouse_wheel();
@@ -2216,7 +2237,8 @@ mod host {
             }
             // The auto press likewise reaches a real first pad, which hides
             // the stand-in.
-            if slot == 0 {
+            // (Local: every connected pad; this PC's is not the first.)
+            {
                 pad.buttons |= super::auto_buttons();
             }
             Some(pad)
@@ -2226,9 +2248,17 @@ mod host {
             let mut down = scripted();
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
+                // mouse buttons (below 0x08) and no host-layer hotkeys (F1/F2/F3/Right Alt).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|&vk| {
+                        !(0x10..=0x12).contains(&vk)
+                            && vk != VK_F1 as u8
+                            && vk != VK_F2 as u8
+                            && vk != VK_F3 as u8
+                            && vk != VK_F4 as u8
+                            && vk != VK_RMENU as u8
+                            && !down.contains(&vk)
+                    })
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
@@ -2744,7 +2774,11 @@ mod tests {
     #[test]
     fn mouse_side_middle_buttons_wheel_and_pc_keys_map_to_pad() {
         let p = fallback(
-            &[key(0xA4), key(b'G'), key(b'T'), key(b'M')],
+            &[
+                key(0xA1), key(b'R'), key(b'V'), key(b'E'), key(b'H'), key(0xA4),
+                key(b'Z'), key(b'G'), key(b'T'), key(b'M'), key(0xDB), key(0xDD),
+                key(0xA3), key(b'C'), key(0xBD), key(0xBB),
+            ],
             MouseLookState {
                 middle_button: true,
                 xbutton1: true,
@@ -2755,8 +2789,28 @@ mod tests {
         );
         assert_eq!(
             p.buttons,
-            DOWN | LEFT | UP | MENU | RIGHT_STICK | LEFT_SHOULDER | RIGHT_SHOULDER | RIGHT
+            A | B | VIEW | RIGHT | DOWN | LEFT | UP | MENU
+                | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | RIGHT_STICK
         );
+        assert_eq!(p.left_trigger, 1.0);
+        assert_eq!(p.right_trigger, 1.0);
+
+        let special = fallback(&[key(b'B')], MouseLookState::default());
+        assert_eq!(special.buttons, LEFT_STICK | RIGHT_STICK);
+
+        // Non-PC Xbox-letter holdovers (Y=Y, X=X on foot, N=R3, Z=LT) must NOT fire.
+        let non_pc = fallback(&[key(b'Y'), key(b'X'), key(b'N')], MouseLookState::default());
+        assert_eq!(non_pc.buttons, 0);
+        let z_minimap = fallback(&[key(b'Z')], MouseLookState::default());
+        assert_eq!(z_minimap.buttons, DOWN);
+        assert_eq!(z_minimap.left_trigger, 0.0);
+
+        // Drive Mode: E honks (L3) + X ducks (X).
+        let drive = fallback(
+            &[key(b'E'), key(b'X')],
+            MouseLookState { drive_mode: true, ..MouseLookState::default() },
+        );
+        assert_eq!(drive.buttons, RIGHT | LEFT_STICK | X);
     }
 
     #[cfg(windows)]

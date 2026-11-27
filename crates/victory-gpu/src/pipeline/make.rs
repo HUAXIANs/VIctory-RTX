@@ -41,7 +41,6 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
-    /// The formats its state declares for what a draw draws into (zeros without graphics state).
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -142,34 +141,19 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
     None
 }
 
-/// Confirmed first-scene / core SSS / bake producers. Prepared early at
-/// creation on the high-priority `screen` queue so cutscene skin SSS resolve
-/// (`PS_SSSResolve`), LUT baking, ambient GI stand-in, and skin bakes never
-/// sit behind hundreds of cold background pipelines or drop their first frame.
+/// Confirmed first-scene producers. Prepare these at creation even on a cold
+/// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
-    const ESSENTIAL_NAMES: [&[u8]; 4] = [
-        b"CS_BakeLUT",
-        b"PS_SSSResolve",
-        b"PS_CompositeNMB",
-        b"CS_GenerateMaterialMasks",
-    ];
     shaders.iter().any(|s| {
-        s.ambient.is_some()
-            || s.draws_sky
-            || matches!(
-                s.hash.as_str(),
-                "970c4fbb3b017c0e"
-                    | "068c90badc86f1fd"
-                    | "e4a7e088c7780ce8"
-                    | "ebe4e53f031f5249"
-                    | "2cc4c197ee29e291"
-                    | "369cbe906ea72764"
-            )
-            || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
-            || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&s.hash.as_str())
-            || ESSENTIAL_NAMES
-                .iter()
-                .any(|name| s.container.windows(name.len()).any(|w| w == *name))
+        matches!(
+            s.hash.as_str(),
+            "970c4fbb3b017c0e"
+                | "068c90badc86f1fd"
+                | "e4a7e088c7780ce8"
+                | "ebe4e53f031f5249"
+                | "2cc4c197ee29e291"
+                | "369cbe906ea72764"
+        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
@@ -664,22 +648,13 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok());
-        let limited_ram = crate::residency::limited_host_ram();
-        let mut workers = worker_count_for(
-            asked,
+        let workers = worker_count_for(
+            std::env::var("VICTORY_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
-            limited_ram,
+            crate::residency::limited_host_ram(),
         );
-        // On high-core-count CPUs, 16+ simultaneous driver DXIL->SASS compiles
-        // (`ptxas`) can spike 4-6 GiB of transient commit RAM during cold
-        // cache warm; cap to 6 on limited-RAM hosts and 10 on spacious hosts
-        // unless explicitly overridden via VICTORY_PIPELINE_WORKERS.
-        if asked.is_none() {
-            workers = workers.min(if limited_ram { 6 } else { 10 });
-        }
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         WORKERS.store((workers + screens) as u64, Ordering::Relaxed);
@@ -1032,25 +1007,5 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
-    }
-
-    #[test]
-    fn a_pipeline_for_bound_formats_is_made_once() {
-        let p = Arc::new(Pending::new(Vec::new(), Some(Box::new(GraphicsState::declaring(24)))));
-        assert_eq!(p.formats, [24, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let g = p.graphics.as_deref().unwrap();
-        let (a, b) = ([26, 0, 0, 0, 0, 0, 0, 0, 0], [28, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let first = variant(&p, g, &a);
-        assert_eq!(first.formats, a);
-        assert_ne!(first.key, p.key);
-        assert!(Arc::ptr_eq(first, variant(&p, g, &a)));
-        let second = variant(&p, g, &b);
-        assert_eq!(second.formats, b);
-        assert!(!Arc::ptr_eq(first, second));
-        assert_ne!(second.key, first.key);
-        assert!(Arc::ptr_eq(first, variant(&p, g, &a)));
-        assert!(Arc::ptr_eq(second, variant(&p, g, &b)));
-        assert_eq!(first.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 }

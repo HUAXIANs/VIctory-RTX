@@ -280,7 +280,6 @@ pub enum StageIo {
     },
     Cs(ComputeIo),
     Ms(MeshIo),
-    Gs,
 }
 
 /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
@@ -727,7 +726,6 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 ],
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
-            HwStage::Gs => StageIo::Gs,
             _ => StageIo::None,
         };
         out.push(NativeProgram {

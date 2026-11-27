@@ -288,13 +288,10 @@ impl Drop for StaticSamplers {
     }
 }
 
-/// `VICTORY_SAMPLERS_MADE=0` re-enables loading static-sampler PSOs from the
-/// pipeline library; default ON (compile per run) because NVIDIA bakes static
-/// sampler table indices into library blobs, causing run-to-run wrong sampler
-/// bindings (black/charcoal faces and posterized lighting).
+/// `VICTORY_SAMPLERS_MADE=1`: see [`with_static_samplers`].
 fn samplers_made() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_some_and(|v| v == "1"))
 }
 
 /// Pipelines with static samplers: loaded from the library (each one may read
@@ -578,23 +575,8 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 pub(crate) fn pipeline(
     name: &str,
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    mut create: impl FnMut() -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
-    let mut make_retry = || {
-        let mut last = create();
-        for _ in 0..2 {
-            if let Err(ref e) = last
-                && e.code().0 == E_OUTOFMEMORY
-            {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                last = create();
-            } else {
-                break;
-            }
-        }
-        last
-    };
     let wide = HSTRING::from(name);
     let samplers = STATIC_SAMPLERS.get();
     let Some(library) = library().filter(|_| !(samplers && samplers_made())) else {
@@ -602,7 +584,7 @@ pub(crate) fn pipeline(
         if samplers {
             WITH_SAMPLERS[if samplers_made() { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
         }
-        return make_retry();
+        return create();
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -631,7 +613,7 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        make_retry()?
+        create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     if samplers {
@@ -791,23 +773,10 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let Some(mut bytes) = zeroed(size) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::OutOfMemory,
-            format!("no memory for {size}-byte pipeline library buffer"),
-        ));
-    };
+    let mut bytes = vec![0u8; size];
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)
-}
-
-/// `n` zero bytes, or `None` when the host has no memory for them (#2007).
-fn zeroed(n: usize) -> Option<Vec<u8>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).ok()?;
-    v.resize(n, 0);
-    Some(v)
 }
 
 /// Renames the written library `tmp` over the library's file in `dir`. This
@@ -1048,12 +1017,6 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
-    }
-
-    #[test]
-    fn a_save_buffer_the_host_cannot_give_is_refused() {
-        assert!(zeroed(usize::MAX / 2).is_none());
-        assert_eq!(zeroed(100).as_deref(), Some(&[0u8; 100][..]));
     }
 
     #[test]

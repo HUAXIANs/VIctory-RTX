@@ -299,7 +299,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // from the same card-written source satisfies this read (before: the
     // copy was skipped and the shader read the uploaded bytes, zero where the
     // card wrote packed light). Counted in [`ALIAS_AFTER_UPLOAD`].
-    let new_source = list.alias_source_changed(to, from);
+    let new_source = list.alias_source_changed(&to, &from);
     if new_source && !first {
         ALIAS_AFTER_UPLOAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -775,7 +775,7 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() || crate::tiles::wanted() { first } else { 0 };
+    let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -872,7 +872,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
-        record_upload(list, resource, texture, &staging, &source, 0, copy.aliased);
+        record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
         return;
     }
@@ -941,15 +941,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.bytes.saturating_sub(left_out),
         );
     }
-    record_upload(
-        list,
-        resource,
-        texture,
-        &staging,
-        &staging.buffer,
-        staging.base,
-        copy.aliased,
-    );
+    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1000,7 +992,6 @@ fn record_upload(
     staging: &Staging,
     source: &ID3D12Resource,
     base: u64,
-    aliased: bool,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
@@ -1012,12 +1003,11 @@ fn record_upload(
             _ => Vec::new(),
         }
     };
-    // A texture cut from a block (or reserved) may alias memory another
-    // texture used: wait for prior work before the first upload. Committed
-    // resources cannot appear in an aliasing barrier (`E_INVALIDARG`).
+    // A texture cut from a block may lie where another did: what the card
+    // holds of that one is done with before the first upload into this one.
     // (Not before one that leaves parts out: this host copy was uploaded
     // before, and the parts left out are its contents.)
-    if aliased && !staging.uploaded.load(Relaxed) && skip.is_empty() {
+    if crate::pool::on() && !staging.uploaded.load(Relaxed) && skip.is_empty() {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1389,12 +1379,6 @@ impl Staging {
         }
     }
 
-    /// The title-memory range `[start, end)` this staging buffer reads.
-    pub(crate) fn title_range(&self) -> (usize, usize) {
-        let start = self.memory as usize;
-        (start, start.saturating_add(self.read))
-    }
-
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
@@ -1685,10 +1669,7 @@ impl Staging {
             let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
-            let mut held = self.held_levels(judged);
-            if self.first > 0 && self.first < 32 {
-                held &= !((1u32 << self.first) - 1);
-            }
+            let held = self.held_levels(judged);
             self.detiled.store(held, Relaxed);
             held
         } else {

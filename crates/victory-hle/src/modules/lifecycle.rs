@@ -230,6 +230,25 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+fn english_input() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
+    if !std::env::var_os("VICTORY_IME_ENGLISH").is_some_and(|v| v == "1") {
+        return;
+    }
+    // SAFETY: enumerate loaded layouts; activate only on the window's thread.
+    unsafe {
+        static ENGLISH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let layout = *ENGLISH.get_or_init(|| {
+            let mut layouts = vec![std::ptr::null_mut(); kb::GetKeyboardLayoutList(0, std::ptr::null_mut()).max(0) as usize];
+            let count = kb::GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr()).max(0) as usize;
+            let found = layouts.iter().take(count).find(|&&h| h as usize & 0xffff_ffff == 0x0409_0409).copied();
+            if found.is_none() { tracing::warn!("en-US keyboard layout unavailable; keeping current input language"); }
+            found.unwrap_or(std::ptr::null_mut()) as usize
+        });
+        if layout != 0 { kb::ActivateKeyboardLayout(layout as kb::HKL, 0); }
+    }
+}
+
 /// Puts our procedure in front of the title's and registers Win32 Raw Mouse
 /// Input on `hwnd` so camera look receives unaccelerated hardware deltas.
 fn hook(hwnd: HWND) {
@@ -244,6 +263,9 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        if wm::GetParent(hwnd).is_null() {
+            english_input();
+        }
         let rid = RAWINPUTDEVICE {
             usUsagePage: HID_USAGE_PAGE_GENERIC,
             usUsage: HID_USAGE_GENERIC_MOUSE,
@@ -284,6 +306,9 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    if message == wm::WM_SETFOCUS {
+        english_input();
     }
     // Release mouse capture and clear pending raw deltas immediately on focus
     // loss or deactivation so cursor clip and inputs never get stuck.

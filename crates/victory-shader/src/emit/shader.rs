@@ -28,13 +28,13 @@ pub const SLOT_STRIDES: u8 = 255;
 /// shaders that only inspect views from descriptor tables (`RootType::Table`).
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
-pub const SLOT_TABLE_STRIDES: u8 = 250;
+pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// (Fox T, diagnostics meter `VICTORY_BVH_WALK=1`) The root UAV `u<SLOT_WALK>` in
 /// [`ROOT_CBV_SPACE`]: [`WALK_SLOTS`] dwords, one per thread of a dispatch (its
 /// `SV_DispatchThreadID` x + 4096 y, modulo the slots); each ray-tracing node test a
 /// thread runs adds 1 (a box node) or 0x10000 (a triangle) to its dword. The host reads
 /// the buffer back after each dispatch that has it.
-pub const SLOT_WALK: u8 = 249;
+pub const SLOT_WALK: u8 = 251;
 /// Dwords of the [`SLOT_WALK`] buffer.
 pub const WALK_SLOTS: u32 = 1 << 22;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
@@ -47,37 +47,6 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
-
-/// The root SRV `t<SLOT_ADDRS>` in [`ROOT_CBV_SPACE`] of a shader that loads a
-/// buffer or ray-tracing acceleration-structure descriptor from the dynamic
-/// view heap (`ResourceDescriptorHeap`) and reads its 64-bit console GPU
-/// virtual address as data (`shadowmask:CS_TraceShadowRays_*`): two dwords per
-/// heap slot (`lo`, `hi`, 0 when absent), indexed by clamped heap slot.
-pub const SLOT_ADDRS: u8 = 251;
-/// The root SRV `t<SLOT_TWINS>` in [`ROOT_CBV_SPACE`] of a shader translated
-/// for a host whose shader-visible view heap is capped (e.g. NVIDIA's
-/// 1,000,000-slot limit) and uses a compact indirection table for raw buffer
-/// twins ([`raw_twin_table`]): entry `i` packs the raw-view heap slot in the
-/// low 24 bits ([`TWIN_SLOT_MASK`]) plus flags telling whether slot `i` itself
-/// is a raw UAV ([`TWIN_SELF_UAV`]), whether the twin slot is a raw UAV
-/// ([`TWIN_IS_UAV`]), and whether slot `i` itself is a valid CBV
-/// ([`TWIN_IS_CBV`]).
-pub const SLOT_TWINS: u8 = 252;
-/// Low 24 bits of a [`SLOT_TWINS`] entry: the heap slot index of the raw view.
-pub const TWIN_SLOT_MASK: u32 = 0x00FF_FFFF;
-/// Bit shift and 4-bit mask of the raw-view byte bias (`0..15`, multiple of 4)
-/// stored in bits `24..27` of a [`SLOT_TWINS`] entry so buffer views starting
-/// off a 16-byte boundary (+4/+8/+12) work without shadow copies or stalls.
-pub const TWIN_BIAS_SHIFT: u32 = 24;
-pub const TWIN_BIAS_MASK: u32 = 0xF;
-/// In a [`SLOT_TWINS`] entry: primary slot `i` is itself a raw UAV (while the
-/// low 24 bits name a raw SRV twin of the same bytes for picked loads).
-pub const TWIN_SELF_UAV: u32 = 1 << 29;
-/// In a [`SLOT_TWINS`] entry: the twin slot in the low 24 bits is a raw UAV
-/// (not an SRV).
-pub const TWIN_IS_UAV: u32 = 1 << 30;
-/// In a [`SLOT_TWINS`] entry: primary slot `i` is a valid CBV.
-pub const TWIN_IS_CBV: u32 = 1 << 31;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -151,7 +120,7 @@ pub const USER_BVH_EMPTY: u32 = 0x108;
 /// infinities stored through typed views (images, typed buffers), NaNs and
 /// infinities exported to float colour targets. Counted where they are made,
 /// before any guard.
-pub const SLOT_NAN: u8 = 248;
+pub const SLOT_NAN: u8 = 250;
 /// Programs the [`SLOT_NAN`] buffer has room for.
 pub const NAN_SLOTS: u32 = 1 << 14;
 /// (Fox T, `VICTORY_NAN_ORIGIN`) After the programs' counts, per program named
@@ -259,36 +228,6 @@ pub fn raw_views() -> u32 {
         return first;
     }
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Last valid slot index of the host's capped view heap when raw buffer twins
-/// are resolved through [`SLOT_TWINS`] instead of a 2^21 direct offset (0: off).
-/// The four top slots of the heap hold fixed null descriptors:
-/// - `limit`: null 2D texture SRV (`view_heap_limit`)
-/// - `limit - 1`: null raw buffer SRV
-/// - `limit - 2`: null raw buffer UAV
-/// - `limit - 3`: null CBV
-static RAW_TWIN_TABLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-#[cfg(test)]
-thread_local! {
-    /// For a test's thread alone.
-    pub(crate) static RAW_TWIN_TABLE_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
-/// See [`RAW_TWIN_TABLE`].
-pub fn set_raw_twin_table(limit: u32) {
-    debug_assert!(limit == 0 || limit >= 4);
-    RAW_TWIN_TABLE.store(limit, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// See [`RAW_TWIN_TABLE`].
-pub fn raw_twin_table() -> u32 {
-    #[cfg(test)]
-    if let Some(limit) = RAW_TWIN_TABLE_HERE.get() {
-        return limit;
-    }
-    RAW_TWIN_TABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) struct Shader {

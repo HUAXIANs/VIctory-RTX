@@ -122,20 +122,16 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use link::{link_mesh, link_mesh_needs, link_mesh_pipeline, mesh_fits};
+pub use link::{link_mesh, mesh_fits};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, NAN_ORIGINS, NAN_ORIGIN_DWORDS, NAN_SLOTS,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRS, SLOT_FAULTS, SLOT_MEMORY, SLOT_NAN, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TWINS, SLOT_WALK, TWIN_BIAS_MASK, TWIN_BIAS_SHIFT,
-    TWIN_IS_CBV, TWIN_IS_UAV, TWIN_SELF_UAV, TWIN_SLOT_MASK, USER_BVH_EMPTY, USER_DATA_SPACE,
-    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_NAN_SLOT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, WALK_SLOTS, raw_twin_table,
-    raw_views, set_raw_twin_table, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -422,8 +418,6 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&shader::raw_twin_table().to_le_bytes());
-    out.push(u8::from(lower::intersect::bvh_no_hit()));
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
@@ -600,12 +594,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, geometry, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -864,15 +858,20 @@ fn emit_forms(
                 }
             }
         }
+        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
+        // waves: this form puts group barriers inside branches and loops, and runs 121-124
+        // lost the card in a submission of two programs that had just moved to it
+        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
+        // has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        // Single-wave (`group == 64`) compute shaders use hardware group barriers
-        // (zero SpinSync) and include volumetric/lighting tiled kernels; paired lanes
-        // (`VICTORY_WAVE_PAIRS`) stays exact with zero barriers inside branches/loops.
-        let single_wave_group = matches!(
-            native.io,
-            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64
-        );
-        let scene_kernel = single_wave_group
+        // Both archived kernels use one logical wave per group and have
+        // validated wave32 PSOs on RTX. Explicit policy wins.
+        // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
+        // and `_Tiled_LocalLights`, GTA VI 1.0.2.1) are of that shape too: groups of 64,
+        // an LDS read and write in one lane-branch region, so no other form translates
+        // them on 32-lane hosts and their dispatches were dropped (no volumetric light
+        // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
+        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && matches!(
                 c.digest,
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
@@ -881,8 +880,7 @@ fn emit_forms(
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
             );
-        let wide_before = wide_option.as_deref().map_or(scene_kernel, |v| v == "1");
-        let wide_fallback = wide_option.as_deref().is_none_or(|v| v != "0");
+        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -891,11 +889,20 @@ fn emit_forms(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
-        let mut deep_saved = None;
-        let mut wave_reduction_only = false;
         // Where an approximate form below translates the program, the paired form
         // ([`paired`]) is tried first: it runs each console wave as one host wave and gives
-        // what the console's 64 lanes compute, at no barrier but the entry's.
+        // what the console's 64 lanes compute, at no barrier but the entry's; the approximate
+        // form is kept for a program the paired form does not take. Before, the paired form
+        // was tried only where no form took the program, and 39 of the title's programs ran
+        // approximate, each half-wave counting, ORing or electing over its own 32 lanes
+        // (shadow-mask tiles and traces, temporal resolves, irradiance-cache and fallback
+        // lighting, light clustering, scattering gathers, decal and fire resolves, the light
+        // atlas, lens-flare scans). 36 now take the paired form; the other three (lens-flare
+        // scans) were the allocation idiom with a multiply-add (`idiom::wave_local` now knows it)
+        // and keep the per-half form, which is exact for them. Only these change: a program
+        // an approximate form does not take goes on as before, and the paired form stays
+        // last for it (`emit_any`). (`VICTORY_WAVE_PAIRS=0` turns the paired form off here
+        // too.)
         let exactly = |approximate: Result<(HostShader, Option<u32>), ShaderError>| {
             if pairs_on() && pairs_first() {
                 let again = paired(c, native, p, io, res);
@@ -923,42 +930,33 @@ fn emit_forms(
                     if done(&again) {
                         return again;
                     }
-                    // Pure LDS-free wave-reduction shaders (e.g. `ptfx_CS_lightAtlas_*`,
-                    // `CS_IrradianceCache_Shade*`) use `WaveActiveBitOr` to scalarize
-                    // per-wave light-list loops. Per-warp 32-lane `local waves` computes
-                    // each warp's exact light union with zero `SpinSync` overhead and
-                    // avoids TDRs when a particle half-wave exits the loop early.
-                    if matches!(
-                        &again,
-                        Err(ShaderError::Unsupported { what, .. })
-                            if *what == "a wave reduction where not every lane runs"
-                    ) && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() == 0)
-                    {
-                        wave_reduction_only = true;
-                    }
                 }
-                deep_saved = deep;
-                // Still stopped where not every lane runs: take per-lane branches
-                // wave-wide (with hardware barrier on single-wave groups or paired
-                // lanes when preferred) before falling back to approximate forms.
-                if (wide_before && !wave_reduction_only) || driver_loop {
+                // Still stopped where not every lane runs: the per-lane branches around
+                // those places taken as the console takes them, by the whole wave at once
+                // ([`widen`]), at two group barriers per such branch.
+                if wide_on || driver_loop {
+                    // (portB) cool_fox turns this barrier form on by itself for two archived
+                    // kernels and the driver's active-lane loops; with
+                    // `VICTORY_WAVE_PAIRS_FIRST=1` the paired form (exact, no barriers inside
+                    // loops) is tried first for them and the wave-wide form stays their
+                    // fallback. Unset (default) or an explicit `VICTORY_WAVE_WIDE=1`:
+                    // cool_fox's order.
                     if wide_option.is_none() && pairs_on() && pairs_first() {
                         let again = paired(c, native, p, io, res);
-                        report("paired lanes, before wave-wide", &again);
+                        report("paired lanes, before cool_fox's wave-wide default", &again);
                         if done(&again) {
                             PAIRED_BEFORE_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             return again;
                         }
                     }
                     let bases = [
-                        deep_saved.as_ref().map(|f| &f.0),
+                        deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
                     ];
-                    let active_loop_only = !wide_before && driver_loop;
-                    for base in bases.into_iter().flatten() {
-                        let again = widen(c, native, base, why, active_loop_only);
+                    if let Some(base) = bases.into_iter().flatten().next() {
+                        let again = widen(c, native, base, why, driver_loop);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again;
@@ -1039,32 +1037,14 @@ fn emit_forms(
                 }
             }
         }
-        // Final fallback: for shaders that still cannot emit Wave32 even with local waves
-        // (e.g. LDS read+write in a lane-branch region), widen branches with bounded SpinSync.
-        if wide_fallback && (!wide_before || wave_reduction_only) {
-            let bases = [
-                deep_saved.as_ref().map(|f| &f.0),
-                forms[1].1.as_ref().map(|f| &f.0),
-                forms[0].1.as_ref().map(|f| &f.0),
-                Some(p),
-            ];
-            for base in bases.into_iter().flatten() {
-                let again = widen(c, native, base, why, false);
-                report("wave-wide branches (fallback)", &again);
-                if done(&again) {
-                    return again;
-                }
-            }
-        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs), or a lane mask holding lanes outside EXEC read as data in a native
-    // wave32/wave64 compute program: right once the wave takes that skip together ([`widen`];
-    // the lowering has named the skipped blocks).
+    // trace programs): right once the wave takes that skip together ([`widen`]; the
+    // lowering has named the skipped blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
-                && (what == lower::LANE_MASK || what == lower::MASK_ELSEWHERE)
+                && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
@@ -1182,8 +1162,7 @@ fn widen(
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
-        // Per-console-wave arrival-counter sync (`SpinSync`) handles multi-wave groups too.
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() >= 64 => {}
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -1332,10 +1311,12 @@ fn emit_program(
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    let geometry = native.stage == HwStage::Gs;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
-    let default_interp = |e: &mut container::SigElement| {
+    // Interpolation as DXC declares it by default; pixel inputs that are
+    // read get the mode their barycentrics say.
+    let interpolated = if pixel { &mut inputs } else { &mut outputs };
+    for e in interpolated {
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
             // Constant, as DXC declares it (the AMD compiler crashed on a
@@ -1347,32 +1328,12 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         };
-    };
-    // Interpolation as DXC declares it by default; pixel inputs that are
-    // read get the mode their barycentrics say. Geometry stages carry modes on
-    // both inputs (from VS) and outputs (to PS).
-    if pixel || geometry {
-        for e in &mut inputs {
-            default_interp(e);
-        }
     }
-    if !pixel {
-        for e in &mut outputs {
-            default_interp(e);
-        }
-    }
-    // (DexNom/VIctory 5f4c3df4; applies to VS/MS outputs, PS inputs, and GS
-    // inputs/outputs alike: floats packed beside integers or `SV_IsFrontFace`
-    // carry explicit `nointerpolation` modes in PSV0 even when unread.)
-    if matches!(native.stage, HwStage::Vs | HwStage::Ms | HwStage::Ps | HwStage::Gs)
+    // (DexNom/VIctory 5f4c3df4.)
+    if native.stage == HwStage::Vs
         && let Some(psv) = c.part(FourCC::PSV0)
     {
-        if pixel || geometry {
-            signature_interpolation(psv.data, native.stage, true, &mut inputs)?;
-        }
-        if !pixel {
-            signature_interpolation(psv.data, native.stage, false, &mut outputs)?;
-        }
+        vertex_output_interpolation(psv.data, &mut outputs)?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1406,41 +1367,17 @@ fn emit_program(
         }
         _ => 0,
     };
-    let gs_max_vertices = if geometry {
-        let psv = c.part(FourCC::PSV0).map(|p| p.data);
-        let Some(d) = psv.filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 32)) else {
-            return Err(ShaderError::Malformed("geometry shader lacks PSV0"));
-        };
-        let in_prim = crate::dxbc::u32_at(d, 4)?;
-        let out_topo = crate::dxbc::u32_at(d, 8)?;
-        if in_prim != 3 || out_topo != 5 {
-            return Err(ShaderError::Unsupported {
-                offset: 0,
-                what: "a geometry shader whose input is not triangles or output is not triangle strips",
-            });
-        }
-        let max_v = u32::from(u16::from_le_bytes([
-            *d.get(4 + 26).ok_or(ShaderError::Malformed("truncated PSV0"))?,
-            *d.get(4 + 27).ok_or(ShaderError::Malformed("truncated PSV0"))?,
-        ]));
-        max_v.max(1)
-    } else {
-        0
-    };
-    let l = lower::lower_stage(
-        &lower::Parts {
-            native,
-            p,
-            st,
-            io,
-            res,
-            inputs,
-            outputs,
-            prims,
-            mesh_stride,
-        },
-        gs_max_vertices,
-    )?;
+    let l = lower::lower(&lower::Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs,
+        outputs,
+        prims,
+        mesh_stride,
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1469,18 +1406,15 @@ fn emit_program(
     Ok((shader, wave_size))
 }
 
-/// The title's signature interpolation modes live in PSV0 (vertex/mesh
-/// outputs and pixel inputs). A float packed beside an integer or
-/// `SV_IsFrontFace` can be explicitly constant, as can a float on its own.
-/// `ISG1`/`OSG1` supply the physical rows and columns used to match both tables.
-fn signature_interpolation(
+/// The title's vertex output interpolation lives in PSV0. A float packed
+/// beside an integer can be explicitly constant, as can a float on its own.
+/// OSG1 supplies the physical rows and columns used to match both tables.
+fn vertex_output_interpolation(
     mut data: &[u8],
-    stage: HwStage,
-    for_inputs: bool,
-    sig_elements: &mut [container::SigElement],
+    outputs: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated pipeline validation data");
+        ShaderError::Malformed("truncated vertex pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -1492,21 +1426,10 @@ fn signature_interpolation(
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
-    // these stage and signature count fields (0 = Pixel, 1 = Vertex, 2 = Geometry, 13 = Mesh).
-    if info.len() < 36 {
+    // these stage and signature count fields.
+    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
         return Ok(());
     }
-    let (skip, take_count) = match (stage, for_inputs) {
-        (HwStage::Ps, true) if info[24] == 0 && info[28] != 0 => (0usize, usize::from(info[28])),
-        (HwStage::Gs, true) if info[24] == 2 && info[28] != 0 => (0usize, usize::from(info[28])),
-        (HwStage::Gs, false) if info[24] == 2 && info[29] != 0 => {
-            (usize::from(info[28]), usize::from(info[29]))
-        }
-        (HwStage::Vs | HwStage::Ms, false) if matches!(info[24], 1 | 13) && info[29] != 0 => {
-            (usize::from(info[28]), usize::from(info[29]))
-        }
-        _ => return Ok(()),
-    };
     let resources = size(&mut data)?;
     if resources != 0 {
         let stride = size(&mut data)?;
@@ -1522,23 +1445,23 @@ fn signature_interpolation(
     }
     let count = usize::from(info[28]) + usize::from(info[29]);
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(skip).take(take_count) {
+    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
         let packed = record[10];
-        if packed & 0x40 == 0 || record[13] == 0 {
+        if packed & 0x40 == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid signature interpolation"));
+            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for el in sig_elements.iter_mut().filter(|e| {
+        for output in outputs.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
                 && e.kind == record[11]
         }) {
-            el.interp = record[13];
+            output.interp = record[13];
         }
     }
     Ok(())

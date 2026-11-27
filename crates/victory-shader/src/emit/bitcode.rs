@@ -224,8 +224,6 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
-    /// Current append tail per block id (follows splits spliced before a block's terminator).
-    tail: Vec<usize>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -330,69 +328,6 @@ impl Module {
         }
     }
 
-    /// Evaluates a constant `i32` / `i1` expression through pure integer ops,
-    /// compares, and selects (used to resolve static ESGS/GSVS offsets in GS).
-    pub fn eval_u32(&self, v: V) -> Option<u32> {
-        self.eval_u32_depth(v, 32)
-    }
-
-    fn eval_u32_depth(&self, v: V, depth: u32) -> Option<u32> {
-        if depth == 0 {
-            return None;
-        }
-        match v {
-            V::Const(i) => match self.consts[i as usize].1 {
-                Const::Int(x) => Some(x as u32),
-                _ => None,
-            },
-            V::Inst(i) => match self.insts[i as usize].op {
-                Op::Bin(op, a, b) => {
-                    let x = self.eval_u32_depth(a, depth - 1)?;
-                    let y = self.eval_u32_depth(b, depth - 1)?;
-                    Some(match op {
-                        Bin::Add => x.wrapping_add(y),
-                        Bin::Sub => x.wrapping_sub(y),
-                        Bin::Mul => x.wrapping_mul(y),
-                        Bin::UDiv => x.checked_div(y)?,
-                        Bin::SDiv => (x as i32).checked_div(y as i32)? as u32,
-                        Bin::URem => x.checked_rem(y)?,
-                        Bin::Shl => x.wrapping_shl(y & 31),
-                        Bin::LShr => x.wrapping_shr(y & 31),
-                        Bin::AShr => ((x as i32).wrapping_shr(y & 31)) as u32,
-                        Bin::And => x & y,
-                        Bin::Or => x | y,
-                        Bin::Xor => x ^ y,
-                    })
-                }
-                Op::Cmp(p, a, b) => {
-                    let x = self.eval_u32_depth(a, depth - 1)?;
-                    let y = self.eval_u32_depth(b, depth - 1)?;
-                    let r = match p {
-                        pred::EQ => x == y,
-                        pred::NE => x != y,
-                        pred::IUGT => x > y,
-                        pred::IUGE => x >= y,
-                        pred::IULT => x < y,
-                        pred::IULE => x <= y,
-                        pred::SGT => (x as i32) > (y as i32),
-                        pred::SGE => (x as i32) >= (y as i32),
-                        pred::SLT => (x as i32) < (y as i32),
-                        pred::SLE => (x as i32) <= (y as i32),
-                        _ => return None,
-                    };
-                    Some(u32::from(r))
-                }
-                Op::Select(c, t, f) => {
-                    let cond = self.eval_u32_depth(c, depth - 1)?;
-                    self.eval_u32_depth(if cond & 1 != 0 { t } else { f }, depth - 1)
-                }
-                Op::Cast(Cast::ZExt | Cast::Trunc, a) => self.eval_u32_depth(a, depth - 1),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// `x` where `v` is the integer negation `0 - x` of a value `x` that is no constant.
     pub fn negation_of(&self, v: V) -> Option<V> {
         let V::Inst(i) = v else { return None };
@@ -463,26 +398,8 @@ impl Module {
     }
 
     pub fn new_block(&mut self) -> usize {
-        let id = self.blocks.len();
         self.blocks.push(Block::default());
-        self.tail.push(id);
-        id
-    }
-
-    /// Follows any spliced tails from `block` to its current append block.
-    pub fn resolve(&self, mut block: usize) -> usize {
-        while self.tail[block] != block {
-            block = self.tail[block];
-        }
-        block
-    }
-
-    /// Redirects future instruction appends and terminators targeting `from` to `to`.
-    pub fn redirect_appends(&mut self, from: usize, to: usize) {
-        let from = self.resolve(from);
-        if from != to {
-            self.tail[from] = to;
-        }
+        self.blocks.len() - 1
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -503,7 +420,6 @@ impl Module {
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
-        let block = self.resolve(block);
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
@@ -592,27 +508,7 @@ impl Module {
         self.insts[i as usize].op = Op::Phi(incoming);
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
-        let block = self.resolve(block);
         self.blocks[block].term = Some(t);
-    }
-
-    /// Moves `block`'s terminator (if any) to `cont` and rewrites existing phi
-    /// incoming references from `block` to `cont`, allowing control flow to be
-    /// spliced at the end of `block` before its original terminator.
-    pub fn move_tail(&mut self, block: usize, cont: usize) {
-        let block = self.resolve(block);
-        if let Some(term) = self.blocks[block].term.take() {
-            self.blocks[cont].term = Some(term);
-        }
-        for inst in &mut self.insts {
-            if let Op::Phi(incoming) = &mut inst.op {
-                for (_, pred) in incoming.iter_mut() {
-                    if *pred == block {
-                        *pred = cont;
-                    }
-                }
-            }
-        }
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

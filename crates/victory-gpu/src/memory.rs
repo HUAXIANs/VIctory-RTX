@@ -1076,16 +1076,6 @@ pub(crate) fn ready(
     })
 }
 
-/// Drops the dynamic slot run tracked for a released host view heap so a heap
-/// allocated later at the same address cannot inherit stale slot indices.
-pub(crate) fn release_heap(key: usize) {
-    if let Ok(mut guard) = MEMORY.lock()
-        && let Some(m) = guard.as_mut()
-    {
-        m.heaps.remove(&key);
-    }
-}
-
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
 /// one thread that stores a structure's compacted size) and when title memory
 /// has them, and the copies to a place of that size.

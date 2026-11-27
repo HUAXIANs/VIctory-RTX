@@ -192,7 +192,7 @@ fn sync_aside() -> bool {
 fn sync_early() -> Option<std::time::Duration> {
     static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
-        let ms = std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2u64);
+        let ms = std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u64);
         (ms > 0).then(|| std::time::Duration::from_millis(ms))
     })
 }
@@ -217,6 +217,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
+            let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
             struct Over;
@@ -245,6 +246,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     }
                 }
                 drop(r);
+                priority.keep();
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
                     Over
@@ -684,22 +686,12 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
-        if let Some((ls, ps, cs, lp, pp, cp, hits, misses)) = with_view_heap(host::HostHeap::twin_pool_stats).flatten() {
-            tracing::info!(
-                "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null); \
-                 portable twin pool: singles {ls}/{cs} (peak {ps}), pairs {lp}/{cp} (peak {pp}), intern hits {hits} misses {misses}",
-                twins as f64 / frames,
-                moved as f64 / frames,
-                lost as f64 / frames
-            );
-        } else {
-            tracing::info!(
-                "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
-                twins as f64 / frames,
-                moved as f64 / frames,
-                lost as f64 / frames
-            );
-        }
+        tracing::info!(
+            "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+            twins as f64 / frames,
+            moved as f64 / frames,
+            lost as f64 / frames
+        );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
@@ -799,41 +791,15 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
-    }
-}
-
-/// Gives back a batch of `(heap, first, n)` dynamic slot ranges under a single
-/// `SHADER_HEAPS` read lock and one heap lock per heap.
-#[cfg(windows)]
-pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
-    if items.is_empty() {
-        return;
-    }
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut scratch: Vec<(u32, u32)> = Vec::new();
-    let mut i = 0;
-    while i < items.len() {
-        let heap = items[i].0;
-        scratch.clear();
-        while i < items.len() && items[i].0 == heap {
-            scratch.push((items[i].1, items[i].2));
-            i += 1;
-        }
-        if heaps.iter().any(|&(_, _, h)| h == heap)
-            // SAFETY: registered heaps are live (removed when dropped).
-            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-        {
-            host.release_batch(&scratch);
-        }
+        host.release(id, first, n);
     }
 }
 
@@ -868,7 +834,7 @@ pub(crate) fn constant_slot(
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.constant_at_rebind(index, buffer, gpu, size);
+        host.constant_at(index, buffer, gpu, size);
     }
 }
 
@@ -878,10 +844,6 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
-        drop(heaps);
-        if let Some(Some(host)) = self.host.get() {
-            crate::memory::release_heap(std::ptr::from_ref(host) as usize);
-        }
     }
 }
 
@@ -1427,27 +1389,6 @@ pub(crate) fn make_waiting() {
     }
 }
 
-/// Records dirty 4 KiB page copies of view-heap `SLOT_STRIDES`/`SLOT_TWINS`
-/// tables from CPU upload staging into GDDR7 VRAM. Returns `true` if any heap
-/// recorded work into `list`.
-#[cfg(windows)]
-pub(crate) fn record_strides_sync(
-    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
-) -> bool {
-    let mut any = false;
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps stay live while `SHADER_HEAPS` read lock is held.
-        let heap = unsafe { &*(at as *const Heap) };
-        if !heap.samplers()
-            && let Some(Some(host)) = heap.host.get()
-        {
-            any |= host.record_strides_sync(list);
-        }
-    }
-    any
-}
-
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -1531,21 +1472,13 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 }
 
 /// Device method.
-///
-/// A null `desc` writes a null CBV (`Constant(0, 0)`), matching D3D12's
-/// `CreateConstantBufferView` with a null description (#2449). Leaving the slot
-/// untouched would keep a stale view active.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    let view = match words(desc) {
-        Some([lo, hi, size, _]) => {
-            let address = u64::from(lo) | u64::from(hi) << 32;
-            #[cfg(windows)]
-            crate::loadmeter::view(address, u64::from(size), crate::loadmeter::ViewKind::Constant);
-            View::Constant(address, size)
-        }
-        None => View::Constant(0, 0),
-    };
-    record(handle, view);
+    if let Some([lo, hi, size, _]) = words(desc) {
+        let address = u64::from(lo) | u64::from(hi) << 32;
+        #[cfg(windows)]
+        crate::loadmeter::view(address, u64::from(size), crate::loadmeter::ViewKind::Constant);
+        record(handle, View::Constant(address, size));
+    }
 }
 
 /// Device method.
@@ -2045,21 +1978,6 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
-    }
-
-    #[test]
-    fn null_cbv_clears_a_stale_view() {
-        let null = std::ptr::null();
-        let slots = [0u64; 2 * 4];
-        let a = slots.as_ptr() as u64;
-        create_cbv(null, &[0x1000, 1, 256, 0], a);
-        assert_eq!(view(a), Some(View::Constant(0x1_0000_1000, 256)));
-        create_cbv(null, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Constant(0, 0)));
-        create_srv(null, null, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Shader(0, None)));
-        create_cbv(null, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Constant(0, 0)));
     }
 
     /// The title places its shader-visible heap in its own memory

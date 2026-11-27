@@ -383,9 +383,10 @@ pub(crate) fn dump_targets(frame: u64) {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 {
+        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
+        // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
         dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
     }
@@ -461,7 +462,6 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
-        log_float_stats(frame, i, resource, d.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows);
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
@@ -537,12 +537,11 @@ fn stencil_values(
 }
 
 fn half(h: u16) -> f32 {
-    let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as u32);
+    let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
-        0 => man as f32 * 2f32.powi(-24),
-        31 if man != 0 => return f32::NAN,
+        0 => man * 2f32.powi(-24),
         31 => f32::INFINITY,
-        e => (1.0 + man as f32 / 1024.0) * 2f32.powi(e - 15),
+        e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
     };
     if sign == 1 { -v } else { v }
 }
@@ -550,173 +549,12 @@ fn half(h: u16) -> f32 {
 /// A float packed in `bits` with a 5-bit exponent and `man` mantissa bits
 /// (the 11- and 10-bit floats of R11G11B10).
 fn small_float(bits: u32, man: u32) -> f32 {
-    let (exp, m) = ((bits >> man) & 0x1f, bits & ((1 << man) - 1));
+    let (exp, m) = ((bits >> man) & 0x1f, (bits & ((1 << man) - 1)) as f32);
     match exp {
-        0 => m as f32 / (1 << man) as f32 * 2f32.powi(-14),
-        31 if m != 0 => f32::NAN,
+        0 => m / (1 << man) as f32 * 2f32.powi(-14),
         31 => f32::INFINITY,
-        e => (1.0 + m as f32 / (1 << man) as f32) * 2f32.powi(e as i32 - 15),
+        e => (1.0 + m / (1 << man) as f32) * 2f32.powi(e as i32 - 15),
     }
-}
-
-/// Logs NaN, Inf, negative, and peak finite values for floating-point targets
-/// dumped via `VICTORY_DUMP_TARGETS` (zero overhead when not capturing).
-fn log_float_stats(
-    frame: u64,
-    i: usize,
-    resource: crate::object::This,
-    format: u32,
-    w: usize,
-    h: usize,
-    pitch: usize,
-    rows: &[u8],
-) {
-    let (mut nan_texels, mut inf_texels, mut neg_texels) = (0u64, 0u64, 0u64);
-    let mut max_finite = 0.0f32;
-    let mut first_bad: Option<(usize, usize, [f32; 4])> = None;
-    let mut visit = |x: usize, y: usize, vals: &[f32]| {
-        let mut is_nan = false;
-        let mut is_inf = false;
-        let mut is_neg = false;
-        for &v in vals {
-            if v.is_nan() {
-                is_nan = true;
-            } else if v.is_infinite() {
-                is_inf = true;
-            } else {
-                if v < 0.0 {
-                    is_neg = true;
-                }
-                if v > max_finite {
-                    max_finite = v;
-                }
-            }
-        }
-        if is_nan {
-            nan_texels += 1;
-        }
-        if is_inf {
-            inf_texels += 1;
-        }
-        if is_neg {
-            neg_texels += 1;
-        }
-        if (is_nan || is_inf) && first_bad.is_none() {
-            let mut sample = [0.0f32; 4];
-            for (k, &v) in vals.iter().take(4).enumerate() {
-                sample[k] = v;
-            }
-            first_bad = Some((x, y, sample));
-        }
-    };
-    match format {
-        10 => {
-            // R16G16B16A16_FLOAT
-            for y in 0..h {
-                for x in 0..w {
-                    let at = y * pitch + x * 8;
-                    let c = [
-                        half(u16::from_le_bytes([rows[at], rows[at + 1]])),
-                        half(u16::from_le_bytes([rows[at + 2], rows[at + 3]])),
-                        half(u16::from_le_bytes([rows[at + 4], rows[at + 5]])),
-                        half(u16::from_le_bytes([rows[at + 6], rows[at + 7]])),
-                    ];
-                    visit(x, y, &c);
-                }
-            }
-        }
-        26 => {
-            // R11G11B10_FLOAT
-            for y in 0..h {
-                for x in 0..w {
-                    let at = y * pitch + x * 4;
-                    let p = u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]]);
-                    let c = [
-                        small_float(p & 0x7ff, 6),
-                        small_float((p >> 11) & 0x7ff, 6),
-                        small_float((p >> 22) & 0x3ff, 5),
-                    ];
-                    visit(x, y, &c);
-                }
-            }
-        }
-        2 => {
-            // R32G32B32A32_FLOAT
-            for y in 0..h {
-                for x in 0..w {
-                    let at = y * pitch + x * 16;
-                    let c = [
-                        f32::from_le_bytes(rows[at..at + 4].try_into().unwrap_or([0; 4])),
-                        f32::from_le_bytes(rows[at + 4..at + 8].try_into().unwrap_or([0; 4])),
-                        f32::from_le_bytes(rows[at + 8..at + 12].try_into().unwrap_or([0; 4])),
-                        f32::from_le_bytes(rows[at + 12..at + 16].try_into().unwrap_or([0; 4])),
-                    ];
-                    visit(x, y, &c);
-                }
-            }
-        }
-        16 => {
-            // R32G32_FLOAT
-            for y in 0..h {
-                for x in 0..w {
-                    let at = y * pitch + x * 8;
-                    let c = [
-                        f32::from_le_bytes(rows[at..at + 4].try_into().unwrap_or([0; 4])),
-                        f32::from_le_bytes(rows[at + 4..at + 8].try_into().unwrap_or([0; 4])),
-                    ];
-                    visit(x, y, &c);
-                }
-            }
-        }
-        34 => {
-            // R16G16_FLOAT
-            for y in 0..h {
-                for x in 0..w {
-                    let at = y * pitch + x * 4;
-                    let c = [
-                        half(u16::from_le_bytes([rows[at], rows[at + 1]])),
-                        half(u16::from_le_bytes([rows[at + 2], rows[at + 3]])),
-                    ];
-                    visit(x, y, &c);
-                }
-            }
-        }
-        41 => {
-            // R32_FLOAT
-            for y in 0..h {
-                for x in 0..w {
-                    let at = y * pitch + x * 4;
-                    let c = [f32::from_le_bytes(rows[at..at + 4].try_into().unwrap_or([0; 4]))];
-                    visit(x, y, &c);
-                }
-            }
-        }
-        54 => {
-            // R16_FLOAT
-            for y in 0..h {
-                for x in 0..w {
-                    let at = y * pitch + x * 2;
-                    let c = [half(u16::from_le_bytes([rows[at], rows[at + 1]]))];
-                    visit(x, y, &c);
-                }
-            }
-        }
-        _ => return,
-    }
-    tracing::info!(
-        frame,
-        index = i,
-        ?resource,
-        width = w,
-        height = h,
-        format,
-        nan_texels,
-        inf_texels,
-        neg_texels,
-        max_finite,
-        ?first_bad,
-        "float target stats"
-    );
 }
 
 /// Rows of a host format as 8-bit RGBA: 8-bit color as is, everything else

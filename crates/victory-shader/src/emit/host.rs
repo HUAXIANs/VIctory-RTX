@@ -85,38 +85,21 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                if std::env::var_os("VICTORY_TEST_NVIDIA").is_some() {
-                    let mut chosen: Option<IDXGIAdapter1> = None;
-                    let mut i = 0;
-                    while let Ok(a) = factory.EnumAdapters1(i) {
-                        i += 1;
-                        if let Ok(d) = a.GetDesc1()
-                            && d.VendorId == 0x10DE
-                        {
-                            chosen = Some(a);
-                            break;
-                        }
-                    }
-                    let adapter = chosen.ok_or("no NVIDIA adapter found")?;
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                        .map_err(err)?;
-                } else {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                }
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,
                 // whose first adapter is a display stub that cannot make a
                 // device): that is no hardware device, and the tests that
                 // ask for one skip it, as they do where there is none.
-                if let Some(made) = &device
-                    && let Ok(adapter) =
-                        factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                    && let Ok(desc) = adapter.GetDesc1()
-                    && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                {
-                    return Err("the default device is the software adapter".to_owned());
+                if let Some(made) = &device {
+                    let factory: IDXGIFactory4 =
+                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                        && let Ok(desc) = adapter.GetDesc1()
+                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+                    {
+                        return Err("the default device is the software adapter".to_owned());
+                    }
                 }
             }
             let device = device.ok_or("no device")?;
@@ -328,22 +311,6 @@ impl Host {
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let root = self.root_signature(vs, ps)?;
         let pso = self.pipeline_with(&root, &vs.dxil, &ps.dxil)?;
-        Ok((root, pso))
-    }
-
-    /// A graphics pipeline pairing a stub vertex shader, `gs`, and `ps`.
-    pub fn gs_pipeline(
-        &self,
-        gs: &HostShader,
-        ps: &HostShader,
-    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-        let vs = stub_vs(gs)?;
-        let root = self.root_signature_for(&[
-            (&vs, D3D12_SHADER_VISIBILITY_VERTEX),
-            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
-            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
-        ])?;
-        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
         Ok((root, pso))
     }
 
@@ -1546,174 +1513,5 @@ impl Host {
             drop(keep);
             Ok(out)
         }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn dxil_special_float_and_typed_buffer_invariants() {
-    use super::bitcode::{Attr, Bin, Cast, Term};
-    use super::shader::Shader;
-
-    let Ok(host) = Host::new(false) else {
-        return;
-    };
-    let dev = &host.device;
-    let in_bits: [u32; 8] = [
-        0x7FC0_0000, // +qNaN
-        0xFFC0_0000, // -qNaN
-        0x7F80_0000, // +Inf
-        0xFF80_0000, // -Inf
-        (-1.0f32).to_bits(),
-        0.5f32.to_bits(),
-        65504.0f32.to_bits(),
-        1e20f32.to_bits(),
-    ];
-    let u32_pat: [u32; 8] = [0, 1, 42, 1234, 0x3F80_0000, 0x7FC0_0000, 0x8000_0001, 0xDEAD_BEEF];
-    let mut cs_dxil = {
-        let mut s = Shader::new(false);
-        s.threads = Some([8, 1, 1]);
-        let b = s.entry;
-        let (k0, k1, k2, k3, k4) = (s.m.i32(0), s.m.i32(1), s.m.i32(2), s.m.i32(3), s.m.i32(4));
-        let m1_8 = s.m.i8(1);
-        let iu = s.m.undef(s.t.i32);
-        let res_ret_i = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
-        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
-        let off4 = s.m.bin(b, Bin::Shl, tid, k2);
-        let h_in = s.heap_handle(b, k0, false, false, (11, 0));
-        let h_out = s.heap_handle(b, k1, false, false, (11 | 0x1000, 0));
-        let raw_ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret_i, 139, &[h_in, off4, iu, m1_8, k4]);
-        let u = s.m.extract(b, raw_ld, 0);
-        let x = s.m.cast(b, Cast::Bitcast, u, s.t.f32);
-        let f0 = s.m.f32(0);
-        let sat_f = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
-        let sat = s.m.cast(b, Cast::Bitcast, sat_f, s.t.i32);
-        let fmax_f = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[f0, x]);
-        let fmax = s.m.cast(b, Cast::Bitcast, fmax_f, s.t.i32);
-        let fmin_f = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[f0, x]);
-        let fmin = s.m.cast(b, Cast::Bitcast, fmin_f, s.t.i32);
-        let ui = s.m.cast(b, Cast::FpToUi, x, s.t.i32);
-        let leg16 = s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[x]);
-        let h_r32f = s.heap_handle(b, k2, false, false, (10, 0x409));
-        let r_r32f = s.op(b, "bufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 68, &[h_r32f, tid, iu]);
-        let f_r32f = s.m.extract(b, r_r32f, 0);
-        let bl_r32f = s.m.cast(b, Cast::Bitcast, f_r32f, s.t.i32);
-        let h_r16u = s.heap_handle(b, k3, false, false, (10, 0x409));
-        let r_r16u = s.op(b, "bufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 68, &[h_r16u, tid, iu]);
-        let f_r16u = s.m.extract(b, r_r16u, 0);
-        let bl_r16u = s.m.cast(b, Cast::Bitcast, f_r16u, s.t.i32);
-        for (row, val) in [sat, fmax, fmin, ui, leg16, bl_r32f, bl_r16u].into_iter().enumerate() {
-            let base = s.m.i32((row as u32) * 32);
-            let at = s.m.bin(b, Bin::Add, base, off4);
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_out, at, iu, val, iu, iu, iu, m1_8, k4]);
-        }
-        s.m.terminate(b, Term::Ret);
-        s.finish()
-    };
-    if let Ok(mut v) = super::validator::Validator::load(None) {
-        v.validate(&mut cs_dxil).expect("validate invariants probe cs");
-    }
-    // SAFETY: plain D3D12 compute dispatch and readback on our own test device.
-    unsafe {
-        let rs: ID3D12RootSignature = {
-            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
-                        ..Default::default()
-                    },
-                },
-            };
-            let (mut blob, mut errb) = (None, None);
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut errb)).unwrap();
-            let blob = blob.unwrap();
-            let sl = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            dev.CreateRootSignature(0, sl).unwrap()
-        };
-        let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&rs),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_dxil.as_ptr().cast(), BytecodeLength: cs_dxil.len() },
-            ..Default::default()
-        }).unwrap();
-        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
-        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).unwrap();
-        let buf_d = |sz: u64, fl| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: sz, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: fl, ..Default::default() };
-        let make = |ht, sz: u64, fl, st| -> ID3D12Resource {
-            let mut r = None;
-            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ht, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buf_d(sz, fl), st, None, &mut r).unwrap();
-            r.unwrap()
-        };
-        let up = |bytes: &[u8]| -> ID3D12Resource {
-            let r = make(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-            let mut p = std::ptr::null_mut();
-            r.Map(0, None, Some(&mut p)).unwrap();
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
-            r.Unmap(0, None);
-            r
-        };
-        let b_in = up(std::slice::from_raw_parts(in_bits.as_ptr().cast(), 32));
-        let b_u32 = up(std::slice::from_raw_parts(u32_pat.as_ptr().cast(), 32));
-        let u16x4: [[u16; 4]; 8] = std::array::from_fn(|i| [u32_pat[i] as u16, 0, 0, 0]);
-        let b_u16 = up(std::slice::from_raw_parts(u16x4.as_ptr().cast(), 64));
-        let b_out = make(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 8, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
-        }).unwrap();
-        let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-        let cpu = |i: usize| { let mut h = heap.GetCPUDescriptorHandleForHeapStart(); h.ptr += i * inc; h };
-        dev.CreateShaderResourceView(&b_in, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: 8, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } },
-        }), cpu(0));
-        dev.CreateUnorderedAccessView(&b_out, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 64, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } },
-        }), cpu(1));
-        dev.CreateShaderResourceView(&b_u32, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: 8, ..Default::default() } },
-        }), cpu(2));
-        dev.CreateShaderResourceView(&b_u16, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R16G16B16A16_UINT, ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: 8, ..Default::default() } },
-        }), cpu(3));
-
-        list.SetDescriptorHeaps(&[Some(heap.clone())]);
-        list.SetComputeRootSignature(&rs);
-        list.Dispatch(1, 1, 1);
-        list.ResourceBarrier(&[transition(&b_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-        let rb = make(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-        list.CopyBufferRegion(&rb, 0, &b_out, 0, 256);
-        list.Close().unwrap();
-        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-        queue.Signal(&fence, 1).unwrap();
-        while fence.GetCompletedValue() < 1 { std::thread::yield_now(); }
-
-        let mut ptr = std::ptr::null_mut();
-        rb.Map(0, None, Some(&mut ptr)).unwrap();
-        let data = std::slice::from_raw_parts(ptr.cast::<u32>(), 56);
-        // Row 0: saturate(NaN) == 0, saturate(+Inf) == 1, saturate(-Inf) == 0
-        assert_eq!(&data[0..8], &[0, 0, 0x3F80_0000, 0, 0, 0x3F00_0000, 0x3F80_0000, 0x3F80_0000]);
-        // Row 1: fmax(0, NaN) == 0, fmax(0, -1) == 0
-        assert_eq!(&data[8..13], &[0, 0, 0x7F80_0000, 0, 0]);
-        // Row 2: fmin(0, NaN) == 0, fmin(0, +Inf) == 0
-        assert_eq!(&data[16..20], &[0, 0, 0, 0xFF80_0000]);
-        // Row 3: FpToUi(NaN) == 0, FpToUi(+Inf) == u32::MAX, FpToUi(-1) == 0
-        assert_eq!(&data[24..29], &[0, 0, u32::MAX, 0, 0]);
-        // Row 4: legacyF32ToF16 saturates finite 65504 & 1e20 to 0x7BFF (only +Inf -> 0x7C00)
-        assert_eq!(data[32 + 2], 0x7C00);
-        assert_eq!(data[32 + 6], 0x7BFF);
-        assert_eq!(data[32 + 7], 0x7BFF);
-        // Row 5: bufferLoad.f32 on R32_FLOAT passes all 32-bit patterns bit-exact
-        assert_eq!(&data[40..48], &u32_pat);
-        // Row 6: bufferLoad.f32 on R16G16B16A16_UINT returns raw zero-extended 16-bit ints
-        assert_eq!(&data[48..56], &u32_pat.map(|w| w & 0xFFFF));
-        rb.Unmap(0, None);
     }
 }
