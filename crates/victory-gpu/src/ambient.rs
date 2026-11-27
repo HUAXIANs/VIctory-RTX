@@ -615,14 +615,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float3 sky_anchor = sky_est.rgb * open;
         found = max(lerp(found, sky_anchor, 0.25), sky_anchor * 0.30);
     }
-    float3 was = unpack(light[p]);
-    // What the program left counts as far as it can be true: bound BOTH luma
-    // and per-channel peak so single-channel ray-miss garbage (pure blue or
-    // red/magenta probe blocks) cannot leak at 18x-55x above `found`.
-    float top = max(dot(found, LUMA) * most, 1e-5);
-    float peak_top = max(max(max_ch(found) * most * 1.15, top * 1.35), 0.04);
-    was = bound_color(was, top, peak_top);
-    light[p] = pack(max(was, found));
+    // Do not blend with uninitialized ray-tracing resolve memory when RT is off
+    // (fixes magenta/purple skin and probe-block leaks while keeping sky anchoring).
+    light[p] = pack(found);
 }
 #endif
 "#;
@@ -1026,6 +1021,20 @@ void sanitize_f11_2d(uint3 at : SV_DispatchThreadID) {
     if (any(asuint(s) != asuint(c))) target[at] = s;
 }
 #endif
+#ifdef SANITIZE_F11_3D
+RWTexture3D<float3> target : register(u0);
+[RootSignature(SANITIZE_RS)]
+[numthreads(8, 8, 2)]
+void sanitize_f11_3d(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height || at.z >= depth) return;
+    float3 c = target[at];
+    float3 s = float3(
+        sanitize_unsigned(c.r, 65024.0),
+        sanitize_unsigned(c.g, 65024.0),
+        sanitize_unsigned(c.b, 65024.0));
+    if (any(asuint(s) != asuint(c))) target[at] = s;
+}
+#endif
 "#;
 
 struct SanitizePass {
@@ -1034,6 +1043,7 @@ struct SanitizePass {
     pso_3d: ID3D12PipelineState,
     pso_2d_signed: ID3D12PipelineState,
     pso_2d_f11: ID3D12PipelineState,
+    pso_3d_f11: ID3D12PipelineState,
     heap: ID3D12DescriptorHeap,
     step: u32,
     next: AtomicU32,
@@ -1064,6 +1074,7 @@ fn make_sanitize(device: &ID3D12Device) -> windows::core::Result<SanitizePass> {
     let pso_3d = pipeline("SANITIZE_3D", s!("sanitize_3d"))?;
     let pso_2d_signed = pipeline("SANITIZE_SIGNED_2D", s!("sanitize_signed_2d"))?;
     let pso_2d_f11 = pipeline("SANITIZE_F11_2D", s!("sanitize_f11_2d"))?;
+    let pso_3d_f11 = pipeline("SANITIZE_F11_3D", s!("sanitize_f11_3d"))?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: plain heap creation and increment query.
     let (heap, step) = unsafe {
@@ -1081,6 +1092,7 @@ fn make_sanitize(device: &ID3D12Device) -> windows::core::Result<SanitizePass> {
         pso_3d,
         pso_2d_signed,
         pso_2d_f11,
+        pso_3d_f11,
         heap,
         step,
         next: AtomicU32::new(0),
@@ -1128,11 +1140,14 @@ pub(crate) fn sanitize_hdr(
     };
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    let expected_format = match mode {
-        SanitizeMode::UnsignedR9G9B9E5 | SanitizeMode::SignedF16 => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        SanitizeMode::UnsignedF11 => DXGI_FORMAT_R11G11B10_FLOAT,
+    let format_ok = match mode {
+        SanitizeMode::UnsignedR9G9B9E5 => {
+            d.Format == DXGI_FORMAT_R11G11B10_FLOAT || d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        }
+        SanitizeMode::UnsignedF11 => d.Format == DXGI_FORMAT_R11G11B10_FLOAT,
+        SanitizeMode::SignedF16 => d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
-    if d.Format != expected_format
+    if !format_ok
         || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
         || d.SampleDesc.Count > 1
     {
@@ -1185,7 +1200,7 @@ pub(crate) fn sanitize_hdr(
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + (slot * pass.step) as usize };
                 let desc = if is_3d {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: expected_format,
+                        Format: d.Format,
                         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
                         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                             Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: depth },
@@ -1193,7 +1208,7 @@ pub(crate) fn sanitize_hdr(
                     }
                 } else {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: expected_format,
+                        Format: d.Format,
                         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
                         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                             Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
@@ -1214,11 +1229,13 @@ pub(crate) fn sanitize_hdr(
             (gpu, true)
         }
     };
-    let pso = match (mode, is_3d) {
-        (SanitizeMode::UnsignedR9G9B9E5, true) => &pass.pso_3d,
-        (SanitizeMode::UnsignedR9G9B9E5, false) => &pass.pso_2d,
-        (SanitizeMode::UnsignedF11, _) => &pass.pso_2d_f11,
-        (SanitizeMode::SignedF16, _) => &pass.pso_2d_signed,
+    let pso = match (mode, d.Format, is_3d) {
+        (SanitizeMode::UnsignedR9G9B9E5, DXGI_FORMAT_R11G11B10_FLOAT, true) => &pass.pso_3d_f11,
+        (SanitizeMode::UnsignedR9G9B9E5, DXGI_FORMAT_R11G11B10_FLOAT, false) => &pass.pso_2d_f11,
+        (SanitizeMode::UnsignedR9G9B9E5, _, true) => &pass.pso_3d,
+        (SanitizeMode::UnsignedR9G9B9E5, _, false) => &pass.pso_2d,
+        (SanitizeMode::UnsignedF11, _, _) => &pass.pso_2d_f11,
+        (SanitizeMode::SignedF16, _, _) => &pass.pso_2d_signed,
     };
     list.keep(texture);
     // SAFETY: open command list, live UAV in the currently bound heap, texture in UAV state.

@@ -1,7 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! too. A focused window also has a mouse. A poll thread records changes
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
@@ -30,6 +30,7 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
+const MOUSE_KIND: u32 = 0x20;
 const GAMEPAD_KIND: u32 = 0x4_0000;
 /// Device status of a connected device: connected, input enabled.
 const STATUS_CONNECTED: u32 = 0x3;
@@ -51,11 +52,12 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
-/// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
+/// Devices: host pad slots, the keyboard's stand-in pad, keyboard and mouse.
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+const MOUSE: usize = PADS + 2;
+const DEVICES: usize = MOUSE + 1;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
@@ -95,10 +97,8 @@ pub(crate) fn raw_input_ready() -> bool {
 
 #[cfg(windows)]
 pub(crate) fn push_raw_mouse_delta(dx: i32, dy: i32) {
-    if MOUSE_CAPTURED.load(Ordering::Acquire) {
-        RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
-        RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
-    }
+    RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
 }
 
 #[cfg(windows)]
@@ -160,9 +160,9 @@ const FALLBACK_BUTTONS: [(u8, u32); 25] = [
 ];
 
 /// Mouse-look camera, mouse buttons, wheel pulse, and PC input modifiers
-/// sampled on each input poll.
+/// sampled on each input poll for the PC stand-in gamepad.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct MouseState {
+struct MouseLookState {
     right_x: f32,
     right_y: f32,
     left_button: bool,
@@ -182,15 +182,15 @@ struct MouseState {
 /// poll tick) into a deadzone-compensated right-stick vector `(right_x, right_y)`
 /// in `[-1, 1]`.
 fn mouse_velocity_to_stick(vx: f32, vy: f32, sensitivity: f32, invert_y: bool) -> (f32, f32) {
-    const DEADZONE: f32 = 0.14;
-    const FULL_DEFLECTION_PX: f32 = 22.0;
+    const DEADZONE: f32 = 0.18;
+    const FULL_DEFLECTION_PX: f32 = 24.0;
     let mag = vx.hypot(vy);
-    if mag < 0.15 || !mag.is_finite() {
+    if mag < 0.20 || !mag.is_finite() {
         return (0.0, 0.0);
     }
     let sens = sensitivity.clamp(0.1, 10.0);
     let norm = (mag * sens / FULL_DEFLECTION_PX).min(1.0);
-    let out = (DEADZONE + (1.0 - DEADZONE) * norm.powf(0.82)).min(1.0);
+    let out = (DEADZONE + (1.0 - DEADZONE) * norm.powf(0.80)).min(1.0);
     let sx = (vx / mag) * out;
     let sy_dir = if invert_y { vy } else { -vy };
     let sy = (sy_dir / mag) * out;
@@ -222,21 +222,56 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// GameInput v0 reports cumulative relative motion. Scroll axes stay at zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    buttons: u32,
+    position_x: i64,
+    position_y: i64,
+    wheel_x: i64,
+    wheel_y: i64,
+}
+const _: () = assert!(size_of::<MouseState>() == 40);
+
+/// The next cursor reference and the motion since the previous focused sample.
+#[cfg(any(windows, test))]
+fn mouse_delta(
+    previous: Option<(i32, i32)>,
+    position: Option<(i32, i32)>,
+    size: (i32, i32),
+) -> (Option<(i32, i32)>, (i64, i64)) {
+    let current = position
+        .filter(|_| size.0 > 0 && size.1 > 0)
+        .map(|(x, y)| (x.clamp(0, size.0 - 1), y.clamp(0, size.1 - 1)));
+    let delta = match (previous, current) {
+        (Some((x, y)), Some((nx, ny))) => {
+            (i64::from(nx) - i64::from(x), i64::from(ny) - i64::from(y))
+        }
+        _ => (0, 0),
+    };
+    (current, delta)
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Mouse-look camera velocity and primary mouse buttons (when captured).
-    fn mouse(&mut self) -> MouseState {
-        MouseState::default()
+    /// Native GameInput mouse device state (when focused).
+    fn mouse(&mut self) -> Option<MouseState> {
+        None
+    }
+    /// PC mouse-look camera velocity, mouse buttons, wheel, and walk/drive modifiers.
+    fn mouse_look(&mut self) -> MouseLookState {
+        MouseLookState::default()
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState], mouse: MouseState) -> PadState {
+fn fallback(keys: &[KeyState], mouse: MouseLookState) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -386,10 +421,10 @@ struct DeviceInfo {
 const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
 
 fn kind(index: usize) -> u32 {
-    if index == KEYBOARD {
-        KEYBOARD_KIND
-    } else {
-        GAMEPAD_KIND
+    match index {
+        KEYBOARD => KEYBOARD_KIND,
+        MOUSE => MOUSE_KIND,
+        _ => GAMEPAD_KIND,
     }
 }
 
@@ -425,6 +460,7 @@ impl Device {
 enum Value {
     Pad(PadState),
     Keys(Vec<KeyState>),
+    Mouse(MouseState),
 }
 
 #[repr(C)]
@@ -442,6 +478,7 @@ impl Reading {
         match self.value {
             Value::Pad(_) => GAMEPAD_KIND,
             Value::Keys(_) => KEYBOARD_KIND,
+            Value::Mouse(_) => MOUSE_KIND,
         }
     }
 }
@@ -554,6 +591,408 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+/// `VICTORY_AUTO_A=<seconds>` (from Neptune): for that long after the start,
+/// Enter (the stand-in pad's A) is down for a quarter of a second in every
+/// four, whether or not the window has focus, so an unattended launch gets
+/// through the title's "press A" screens. 0 (the default) is off.
+static AUTO_A: LazyLock<u64> = LazyLock::new(|| {
+    let seconds = std::env::var("VICTORY_AUTO_A")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if seconds > 0 {
+        LazyLock::force(&START);
+        tracing::info!("auto A: pressing A for the first {seconds} s");
+    }
+    seconds
+});
+
+/// Whether the auto press holds A `elapsed` after the start.
+fn auto_a_pressed(elapsed: Duration, seconds: u64) -> bool {
+    elapsed.as_secs() < seconds && elapsed.as_millis() % 4000 < 250
+}
+
+/// How long a scripted tap holds its button.
+const TAP_MS: u64 = 100;
+
+/// How long a screen condition must hold before its wait ends.
+const HOLD_MS: u64 = 500;
+
+/// How long a wait on the screen may take before the script gives up.
+const GIVE_UP_MS: u64 = 180_000;
+
+/// A button by its pad name or its stand-in key's name.
+fn button_named(name: &str) -> Option<u32> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "a" | "enter" => A,
+        "b" | "backspace" => B,
+        "x" => X,
+        "y" => Y,
+        "up" | "arrowup" => UP,
+        "down" | "arrowdown" => DOWN,
+        "left" | "arrowleft" => LEFT,
+        "right" | "arrowright" => RIGHT,
+        "start" | "menu" | "esc" | "escape" => MENU,
+        "back" | "view" | "tab" => VIEW,
+        "lb" => LEFT_SHOULDER,
+        "rb" => RIGHT_SHOULDER,
+        _ => return None,
+    })
+}
+
+/// Seconds as milliseconds; `None` unless finite and not negative.
+fn millis(seconds: &str) -> Option<u64> {
+    seconds
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| (s * 1000.0).round() as u64)
+}
+
+/// A condition on the most recent presented frame's draw count:
+/// `d>=N`, `d>N`, `d<=N`, `d<N`.
+#[derive(Clone, Debug, PartialEq)]
+struct Cond {
+    text: String,
+    op: Op,
+    n: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+}
+
+impl Cond {
+    fn parse(text: &str) -> Option<Cond> {
+        let rest = text.strip_prefix(['d', 'D'])?;
+        let (op, n) = if let Some(n) = rest.strip_prefix(">=") {
+            (Op::Ge, n)
+        } else if let Some(n) = rest.strip_prefix("<=") {
+            (Op::Le, n)
+        } else if let Some(n) = rest.strip_prefix('>') {
+            (Op::Gt, n)
+        } else if let Some(n) = rest.strip_prefix('<') {
+            (Op::Lt, n)
+        } else {
+            return None;
+        };
+        let n = n.trim().parse().ok()?;
+        Some(Cond { text: text.to_owned(), op, n })
+    }
+
+    fn holds(&self, draws: u32) -> bool {
+        match self.op {
+            Op::Ge => draws >= self.n,
+            Op::Gt => draws > self.n,
+            Op::Le => draws <= self.n,
+            Op::Lt => draws < self.n,
+        }
+    }
+}
+
+/// One step of a `VICTORY_AUTO_INPUT` script.
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    /// `@<seconds>`: until that long after the start (a no-op once past).
+    At(u64),
+    /// `w<seconds>`.
+    Wait(u64),
+    /// A button tapped for `TAP_MS`.
+    Tap(u32),
+    /// `d>=N` and the like: until the condition has held for `HOLD_MS`.
+    Until(Cond),
+    /// `rep(<button>,<seconds>,<cond>)`: the button tapped every period until
+    /// the condition holds (looked at before each tap), then held for `HOLD_MS`.
+    Repeat(u32, u64, Cond),
+}
+
+/// Splits at commas outside parentheses.
+fn split_steps(script: &str) -> Vec<&str> {
+    let (mut steps, mut depth, mut from) = (Vec::new(), 0i32, 0);
+    for (i, c) in script.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth <= 0 => {
+                steps.push(&script[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    steps.push(&script[from..]);
+    steps
+}
+
+/// `VICTORY_AUTO_INPUT` as steps: a button name (tapped for `TAP_MS`), a wait
+/// `w<seconds>`, `@<seconds>` (until that long after the process start, a
+/// no-op once past), a wait on the screen `d>=N` / `d<N` (the most recent
+/// presented frame's draw count satisfies it for 500 ms), or
+/// `rep(<button>,<seconds>,<cond>)` (the button tapped every period until
+/// the condition holds). Buttons and waits take an optional repeat `x<n>`
+/// (`Downx3`, `w1x2`). Steps that do not parse are skipped and returned.
+fn parse_script(script: &str) -> (Vec<Step>, Vec<String>) {
+    let mut steps = Vec::new();
+    let mut bad = Vec::new();
+    for step in split_steps(script).into_iter().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(seconds) = step.strip_prefix('@') {
+            match millis(seconds) {
+                Some(ms) => steps.push(Step::At(ms)),
+                None => bad.push(step.to_owned()),
+            }
+            continue;
+        }
+        if let Some(cond) = Cond::parse(step) {
+            steps.push(Step::Until(cond));
+            continue;
+        }
+        if let Some(inner) = step.strip_prefix("rep(").and_then(|s| s.strip_suffix(')')) {
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            match parts.as_slice() {
+                [button, seconds, cond] => match (button_named(button), millis(seconds), Cond::parse(cond)) {
+                    (Some(b), Some(ms), Some(c)) if ms > 0 => steps.push(Step::Repeat(b, ms, c)),
+                    _ => bad.push(step.to_owned()),
+                },
+                _ => bad.push(step.to_owned()),
+            }
+            continue;
+        }
+        let (body, times) = match step.rsplit_once(['x', 'X']) {
+            Some((body, n)) if !body.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                match n.parse::<u32>() {
+                    Ok(n) => (body, n),
+                    Err(_) => {
+                        bad.push(step.to_owned());
+                        continue;
+                    }
+                }
+            }
+            _ => (step, 1),
+        };
+        let wait = body.strip_prefix(['w', 'W']).and_then(millis);
+        match (wait, button_named(body)) {
+            (Some(ms), _) => steps.extend((0..times).map(|_| Step::Wait(ms))),
+            (None, Some(buttons)) => steps.extend((0..times).map(|_| Step::Tap(buttons))),
+            (None, None) => bad.push(step.to_owned()),
+        }
+    }
+    (steps, bad)
+}
+
+/// Where the script is within its current step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    Fresh,
+    /// A tap held over `from..from + TAP_MS`.
+    Tapping { from: u64 },
+    /// A wait on the screen: begun at `started`, the condition holding since `since`.
+    Waiting { started: u64, since: Option<u64> },
+    /// A repeat: begun at `started`, the next tap due at `next`, the last held
+    /// until `until`, the condition holding since `since`.
+    Repeating { started: u64, next: u64, until: u64, since: Option<u64> },
+}
+
+/// A `VICTORY_AUTO_INPUT` script run against the clock and the screen:
+/// advanced at each input poll with the milliseconds since the start and
+/// the draw count of the most recent presented frame, it says which
+/// buttons are held (the same call twice gives the same answer). Taps not
+/// placed by an `@` or a wait on the screen come `gap` ms after the tap
+/// before them; timed steps count from where the step before ended, as
+/// planned, not from when the poll came.
+struct Script {
+    steps: Vec<Step>,
+    gap: u64,
+    i: usize,
+    /// When the current step begins.
+    at: u64,
+    /// A tap came last, with no `@` or screen wait since.
+    after_tap: bool,
+    phase: Phase,
+    /// Given up: no more presses.
+    stopped: bool,
+    /// What the steps said (waits done, giving up), for the log: (warning, text).
+    said: Vec<(bool, String)>,
+    /// Taps begun: when and which buttons.
+    tapped: Vec<(u64, u32)>,
+}
+
+impl Script {
+    fn new(steps: Vec<Step>, start: u64, gap: u64) -> Script {
+        Script {
+            steps,
+            gap,
+            i: 0,
+            at: start,
+            after_tap: false,
+            phase: Phase::Fresh,
+            stopped: false,
+            said: Vec::new(),
+            tapped: Vec::new(),
+        }
+    }
+
+    fn next(&mut self, at: u64) {
+        self.i += 1;
+        self.at = at;
+        self.phase = Phase::Fresh;
+    }
+
+    /// The buttons held at `now` ms with `draws` on the screen.
+    fn advance(&mut self, now: u64, draws: u32) -> u32 {
+        while !self.stopped && self.i < self.steps.len() {
+            match self.steps[self.i].clone() {
+                Step::At(ms) => {
+                    self.after_tap = false;
+                    let at = self.at.max(ms);
+                    self.next(at);
+                }
+                Step::Wait(ms) => {
+                    let at = self.at + ms;
+                    self.next(at);
+                }
+                Step::Tap(buttons) => {
+                    let from = match self.phase {
+                        Phase::Tapping { from } => from,
+                        _ => {
+                            let from = self.at + if self.after_tap { self.gap } else { 0 };
+                            self.phase = Phase::Tapping { from };
+                            self.tapped.push((from, buttons));
+                            from
+                        }
+                    };
+                    if now < from {
+                        return 0;
+                    }
+                    if now < from + TAP_MS {
+                        return buttons;
+                    }
+                    self.after_tap = true;
+                    self.next(from + TAP_MS);
+                }
+                Step::Until(cond) => {
+                    if now < self.at {
+                        return 0;
+                    }
+                    let (started, since) = match self.phase {
+                        Phase::Waiting { started, since } => (started, since),
+                        _ => (now, None),
+                    };
+                    let since = cond.holds(draws).then(|| since.unwrap_or(now));
+                    if since.is_some_and(|s| now - s >= HOLD_MS) {
+                        self.said.push((false, format!("{} after {:.1} s", cond.text, (now - started) as f64 / 1e3)));
+                        self.after_tap = false;
+                        self.next(now);
+                        continue;
+                    }
+                    if now - started >= GIVE_UP_MS {
+                        self.give_up(&cond.text);
+                        return 0;
+                    }
+                    self.phase = Phase::Waiting { started, since };
+                    return 0;
+                }
+                Step::Repeat(buttons, period, cond) => {
+                    if now < self.at {
+                        return 0;
+                    }
+                    let (started, next, until, since) = match self.phase {
+                        Phase::Repeating { started, next, until, since } => (started, next, until, since),
+                        _ => (now, now, 0, None),
+                    };
+                    if now < until {
+                        // A tap under way is held to its end.
+                        return buttons;
+                    }
+                    // Looked at before each tap: none lands once the screen changed.
+                    let since = cond.holds(draws).then(|| since.unwrap_or(now));
+                    if since.is_some_and(|s| now - s >= HOLD_MS) {
+                        self.said.push((
+                            false,
+                            format!("rep until {} after {:.1} s", cond.text, (now - started) as f64 / 1e3),
+                        ));
+                        self.after_tap = false;
+                        self.next(now);
+                        continue;
+                    }
+                    if now - started >= GIVE_UP_MS {
+                        self.give_up(&cond.text);
+                        return 0;
+                    }
+                    if since.is_none() && now >= next {
+                        self.tapped.push((now, buttons));
+                        self.phase = Phase::Repeating { started, next: now + period, until: now + TAP_MS, since };
+                        return buttons;
+                    }
+                    self.phase = Phase::Repeating { started, next, until, since };
+                    return 0;
+                }
+            }
+        }
+        0
+    }
+
+    fn give_up(&mut self, cond: &str) {
+        self.stopped = true;
+        self.said.push((true, format!("gave up waiting for {cond}")));
+    }
+}
+
+/// `VICTORY_AUTO_INPUT`, `VICTORY_AUTO_INPUT_START_S` (default 0),
+/// `VICTORY_AUTO_INPUT_GAP_MS` (default 400), parsed once.
+static AUTO_INPUT: LazyLock<Option<Mutex<Script>>> = LazyLock::new(|| {
+    let script = std::env::var("VICTORY_AUTO_INPUT").ok()?;
+    let number = |name: &str, default: f64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(default)
+    };
+    let start_s = number("VICTORY_AUTO_INPUT_START_S", 0.0);
+    let gap = number("VICTORY_AUTO_INPUT_GAP_MS", 400.0).round() as u64;
+    let (steps, bad) = parse_script(&script);
+    for step in bad {
+        tracing::warn!("auto input: ignoring step {step:?}");
+    }
+    LazyLock::force(&START);
+    tracing::info!("auto input: {} steps, starting at {start_s} s", steps.len());
+    for (i, step) in steps.iter().enumerate() {
+        tracing::debug!(step = i, ?step, "auto input step");
+    }
+    Some(Mutex::new(Script::new(steps, (start_s * 1000.0).round() as u64, gap)))
+});
+
+/// The scripted buttons held now; what the script has to say is logged.
+fn scripted_now(elapsed_ms: u64) -> u32 {
+    let Some(script) = AUTO_INPUT.as_ref() else {
+        return 0;
+    };
+    let draws = victory_gpu::frame::PRESENTED_DRAWS.load(Ordering::Relaxed);
+    let mut script = lock(script);
+    let buttons = script.advance(elapsed_ms, draws);
+    script.tapped.clear();
+    for (warn, line) in std::mem::take(&mut script.said) {
+        if warn {
+            tracing::warn!("auto input: {line}");
+        } else {
+            tracing::info!("auto input: {line}");
+        }
+    }
+    buttons
+}
+
+/// Pad buttons the auto inputs hold now (`VICTORY_AUTO_A`, `VICTORY_AUTO_INPUT`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn auto_buttons() -> u32 {
+    let elapsed = START.elapsed();
+    let a = if *AUTO_A > 0 && auto_a_pressed(elapsed, *AUTO_A) { A } else { 0 };
+    a | scripted_now(elapsed.as_millis() as u64)
+}
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
     START.elapsed().as_micros() as u64
@@ -606,14 +1045,17 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, look) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
+            let look = source.mouse_look();
             let mouse = source.mouse();
-            (pads, keys, mouse)
+            (pads, keys, mouse, look)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, look);
         self.deliver(events);
     }
 
@@ -659,12 +1101,14 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
-        mouse: MouseState,
+        mouse: Option<MouseState>,
+        look: MouseLookState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys, mouse), merged);
+            let pad = pads.into_iter().flatten().fold(fallback(&keys, look), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -673,7 +1117,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, mouse)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, look)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -709,7 +1153,10 @@ impl State {
             }));
         }
         if was != slot.connected {
-            tracing::info!(device = index, connected = !was, "input device");
+            tracing::info!(device = index, kind = kind(index), connected = !was, "input device");
+            if index == MOUSE && !slot.connected {
+                slot.history.clear();
+            }
             let (current, previous) = if was {
                 (0, STATUS_CONNECTED)
             } else {
@@ -1060,7 +1507,10 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
     }
     // SAFETY: checked non-null; the title passes a device id.
     let id = unsafe { &*id };
-    match hub(this).devices.iter().find(|d| d.info.id == *id) {
+    let hub = hub(this);
+    match hub.devices.iter().find(|d| {
+        d.info.id == *id && (d.index != MOUSE || hub.state().slots[MOUSE].connected)
+    }) {
         Some(device) => {
             // SAFETY: checked non-null.
             unsafe { out.write((device as *const Device).cast()) };
@@ -1223,7 +1673,7 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
 extern "system" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
+        _ => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
@@ -1242,6 +1692,16 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
+            unsafe { out.write(*state) };
+            true
+        }
+        _ => false,
+    }
+}
+extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    match &reading(this).value {
+        Value::Mouse(state) if !out.is_null() => {
+            // SAFETY: the caller supplies room for the v0 state.
             unsafe { out.write(*state) };
             true
         }
@@ -1270,7 +1730,7 @@ static READING: Table<25> = Table([
     nothing as *const (),           // 0x68
     key_count as *const (),         // 0x70
     key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
+    mouse_state as *const (),       // 0x80 mouse
     nothing as *const (),           // 0x88 touch
     nothing as *const (),           // 0x90
     nothing as *const (),           // 0x98 motion
@@ -1293,13 +1753,13 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// Host input: XInput pads, the keyboard while our process has focus.
+/// Host input: XInput pads, and keyboard and mouse while our process has focus.
 #[cfg(windows)]
 mod host {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_CAPITAL, VK_F1,
@@ -1369,7 +1829,7 @@ mod host {
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(1.0)
+                .unwrap_or(1.25)
         })
     }
 
@@ -1378,17 +1838,28 @@ mod host {
         *INV.get_or_init(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"))
     }
 
+    fn native_mouse_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_GAMEPAD_MOUSE").is_none_or(|v| v != "0"))
+    }
+
     #[derive(Default)]
     struct MouseLook {
         captured: bool,
+        user_unlocked: bool,
+        skip_cursor_ticks: u8,
         prev_toggle: bool,
         prev_drive_toggle: bool,
         prev_lmb: bool,
         suppress_lmb: bool,
         vx: f32,
         vy: f32,
+        last_move: Option<Instant>,
         wheel_dir: i8,
         wheel_until: Option<Instant>,
+        previous_cursor: Option<(i32, i32)>,
+        native_mouse: MouseState,
+        last_native: Option<MouseState>,
     }
 
     impl MouseLook {
@@ -1403,6 +1874,8 @@ mod host {
             let _ = take_mouse_wheel();
             self.vx = 0.0;
             self.vy = 0.0;
+            self.last_move = None;
+            self.skip_cursor_ticks = 0;
             self.suppress_lmb = false;
             self.wheel_dir = 0;
             self.wheel_until = None;
@@ -1450,21 +1923,29 @@ mod host {
             let _ = take_raw_mouse_delta();
             FOCUS_LOST.store(false, Ordering::Release);
             self.captured = true;
+            self.skip_cursor_ticks = 2;
             self.vx = 0.0;
             self.vy = 0.0;
+            self.last_move = None;
             MOUSE_CAPTURED.store(true, Ordering::Release);
         }
 
-        fn poll(&mut self) -> MouseState {
+        fn poll(&mut self) -> MouseLookState {
             if FOCUS_LOST.swap(false, Ordering::AcqRel) {
                 self.release();
+                self.previous_cursor = None;
+                self.native_mouse = MouseState::default();
+                self.last_native = None;
             }
-            let Some(hwnd) = foreground_ours() else {
+            let Some(hwnd) = focused_window() else {
                 self.release();
                 self.prev_toggle = false;
                 self.prev_drive_toggle = false;
                 self.prev_lmb = false;
-                return MouseState::default();
+                self.previous_cursor = None;
+                self.native_mouse = MouseState::default();
+                self.last_native = None;
+                return MouseLookState::default();
             };
             // SAFETY: plain async key state queries.
             let (toggle_down, drive_down, lmb_down, rmb_down, mmb_down, xb1_down, xb2_down, walk_mode) = unsafe {
@@ -1498,15 +1979,27 @@ mod host {
                 self.wheel_until = None;
             }
 
-            if !mouse_look_enabled() {
+            let mut native_buttons = 0u32;
+            if lmb_down {
+                native_buttons |= 1 << 0;
+            }
+            if rmb_down {
+                native_buttons |= 1 << 1;
+            }
+            if mmb_down {
+                native_buttons |= 1 << 2;
+            }
+
+            let Some(rect) = Self::client_rect_screen(hwnd) else {
                 self.release();
-                return MouseState {
+                self.last_native = None;
+                return MouseLookState {
                     walk_mode,
                     drive_mode,
-                    wheel_dir: self.wheel_dir,
-                    ..MouseState::default()
+                    ..MouseLookState::default()
                 };
-            }
+            };
+
             let toggle_edge = toggle_down && !self.prev_toggle;
             self.prev_toggle = toggle_down;
             let lmb_edge = lmb_down && !self.prev_lmb;
@@ -1514,88 +2007,139 @@ mod host {
             if !lmb_down {
                 self.suppress_lmb = false;
             }
-            let Some(rect) = Self::client_rect_screen(hwnd) else {
+
+            if !mouse_look_enabled() {
                 self.release();
-                return MouseState {
+                self.update_unclipped_native(hwnd, native_buttons, wheel);
+                return MouseLookState {
                     walk_mode,
                     drive_mode,
-                    ..MouseState::default()
+                    wheel_dir: self.wheel_dir,
+                    ..MouseLookState::default()
                 };
-            };
+            }
+
             if toggle_edge {
                 if self.captured {
+                    self.user_unlocked = true;
                     self.release();
                 } else {
+                    self.user_unlocked = false;
                     self.engage(&rect);
                 }
-                return MouseState {
+                self.update_unclipped_native(hwnd, native_buttons, wheel);
+                return MouseLookState {
                     walk_mode,
                     drive_mode,
-                    ..MouseState::default()
+                    ..MouseLookState::default()
                 };
             }
+
             if !self.captured {
-                if lmb_edge {
-                    let mut pt = POINT::default();
-                    // SAFETY: plain cursor query.
-                    if unsafe { GetCursorPos(&mut pt) } != 0
-                        && pt.x >= rect.left
-                        && pt.x < rect.right
-                        && pt.y >= rect.top
-                        && pt.y < rect.bottom
-                    {
-                        self.engage(&rect);
+                let mut pt = POINT::default();
+                // SAFETY: plain cursor query.
+                let inside = unsafe { GetCursorPos(&mut pt) } != 0
+                    && pt.x >= rect.left
+                    && pt.x < rect.right
+                    && pt.y >= rect.top
+                    && pt.y < rect.bottom;
+                // Auto-engage when focused with cursor inside the game window
+                // (unless explicitly unlocked via F1/Right Alt, in which case
+                // clicking inside the game client area re-locks mouse-look).
+                if inside && (!self.user_unlocked || lmb_edge) {
+                    if self.user_unlocked && lmb_edge {
                         self.suppress_lmb = true;
                     }
+                    self.user_unlocked = false;
+                    self.engage(&rect);
+                } else {
+                    self.update_unclipped_native(hwnd, native_buttons, wheel);
+                    return MouseLookState {
+                        walk_mode,
+                        drive_mode,
+                        ..MouseLookState::default()
+                    };
                 }
-                return MouseState {
-                    walk_mode,
-                    drive_mode,
-                    ..MouseState::default()
-                };
             }
+
             let cx = (rect.left + rect.right) / 2;
             let cy = (rect.top + rect.bottom) / 2;
+            let max_step_x = ((rect.right - rect.left) / 2).max(64);
+            let max_step_y = ((rect.bottom - rect.top) / 2).max(64);
             // SAFETY: keeps cursor clipped inside our focused client area.
             unsafe { ClipCursor(&rect) };
-            let (dx, dy) = if raw_input_ready() {
-                let (rx, ry) = take_raw_mouse_delta();
-                // Keep hidden cursor centered so mouse clicks never land outside
-                // the client rect if the window resizes or cursor is released.
-                if rx != 0 || ry != 0 {
+
+            // Dual-source hardware delta: prefer unaccelerated WM_INPUT raw
+            // deltas when delivered, and seamlessly fall back to GetCursorPos
+            // delta from client center whenever WM_INPUT delivers (0, 0).
+            let (rx, ry) = take_raw_mouse_delta();
+            let mut pt = POINT::default();
+            // SAFETY: plain cursor query.
+            let got_pt = unsafe { GetCursorPos(&mut pt) != 0 };
+            let (dx_i32, dy_i32) = if rx != 0 || ry != 0 {
+                if got_pt && (pt.x != cx || pt.y != cy) {
                     // SAFETY: recenters hidden cursor inside focused client rect.
                     unsafe { SetCursorPos(cx, cy) };
                 }
-                (rx as f32, ry as f32)
-            } else {
-                let mut pt = POINT::default();
-                // SAFETY: fallback delta from center when Raw Input is absent.
-                let got = unsafe { GetCursorPos(&mut pt) != 0 };
-                if got {
-                    let dx = (pt.x - cx) as f32;
-                    let dy = (pt.y - cy) as f32;
+                self.skip_cursor_ticks = 0;
+                (rx, ry)
+            } else if got_pt {
+                if self.skip_cursor_ticks > 0 {
+                    self.skip_cursor_ticks -= 1;
                     if pt.x != cx || pt.y != cy {
-                        // SAFETY: recenters cursor inside focused client rect.
+                        // SAFETY: recenters hidden cursor after engage.
                         unsafe { SetCursorPos(cx, cy) };
                     }
-                    (dx, dy)
+                    (0, 0)
                 } else {
-                    (0.0, 0.0)
+                    let cdx = pt.x - cx;
+                    let cdy = pt.y - cy;
+                    if cdx != 0 || cdy != 0 {
+                        // SAFETY: recenters hidden cursor inside focused client rect.
+                        unsafe { SetCursorPos(cx, cy) };
+                    }
+                    if cdx.abs() <= max_step_x && cdy.abs() <= max_step_y {
+                        (cdx, cdy)
+                    } else {
+                        (0, 0)
+                    }
                 }
+            } else {
+                (0, 0)
             };
-            // Crisp 0.35 decay at 4 ms poll cadence: bridges 250 Hz input to
-            // 30-60 FPS reads without sluggish camera drift after stopping.
-            self.vx = self.vx * 0.35 + dx;
-            self.vy = self.vy * 0.35 + dy;
-            if self.vx.abs() < 0.05 {
-                self.vx = 0.0;
+
+            if native_mouse_enabled() {
+                self.native_mouse.position_x += i64::from(dx_i32);
+                self.native_mouse.position_y += i64::from(dy_i32);
+                self.native_mouse.wheel_y += i64::from(wheel);
+                self.native_mouse.buttons = native_buttons;
+                self.last_native = Some(self.native_mouse);
+            } else {
+                self.last_native = None;
             }
-            if self.vy.abs() < 0.05 {
+
+            if dx_i32 != 0 || dy_i32 != 0 {
+                self.last_move = Some(now);
+            }
+            // Frame-rate-independent velocity hold (~36 ms time constant at 250 Hz,
+            // crisp zeroing after 48 ms idle) so 17-60 FPS game frames never miss
+            // mouse flicks and never drift once the hand stops.
+            if self.last_move.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(48)) {
+                self.vx = 0.0;
                 self.vy = 0.0;
+            } else {
+                self.vx = self.vx * 0.85 + dx_i32 as f32;
+                self.vy = self.vy * 0.85 + dy_i32 as f32;
+                if self.vx.abs() < 0.05 {
+                    self.vx = 0.0;
+                }
+                if self.vy.abs() < 0.05 {
+                    self.vy = 0.0;
+                }
             }
             let (right_x, right_y) =
                 mouse_velocity_to_stick(self.vx, self.vy, mouse_sensitivity(), mouse_invert_y());
-            MouseState {
+            MouseLookState {
                 right_x,
                 right_y,
                 left_button: lmb_down && !self.suppress_lmb,
@@ -1607,6 +2151,35 @@ mod host {
                 walk_mode,
                 drive_mode,
             }
+        }
+
+        fn update_unclipped_native(&mut self, hwnd: HWND, buttons: u32, wheel: i32) {
+            if !native_mouse_enabled() {
+                self.last_native = None;
+                return;
+            }
+            let (mut point, mut rect) = (POINT::default(), RECT::default());
+            // SAFETY: all outputs are local and all coordinates use the same window.
+            let sampled = unsafe {
+                GetCursorPos(&mut point) != 0
+                    && ScreenToClient(hwnd, &mut point) != 0
+                    && GetClientRect(hwnd, &mut rect) != 0
+                    && GetForegroundWindow() == hwnd
+            };
+            let position = sampled.then_some((point.x, point.y));
+            let (cursor, (dx, dy)) =
+                mouse_delta(self.previous_cursor, position, (rect.right, rect.bottom));
+            self.previous_cursor = cursor;
+            if cursor.is_none() {
+                self.native_mouse = MouseState::default();
+                self.last_native = None;
+                return;
+            }
+            self.native_mouse.position_x += dx;
+            self.native_mouse.position_y += dy;
+            self.native_mouse.wheel_y += i64::from(wheel);
+            self.native_mouse.buttons = buttons;
+            self.last_native = Some(self.native_mouse);
         }
     }
 
@@ -1641,12 +2214,17 @@ mod host {
                     }
                 }
             }
+            // The auto press likewise reaches a real first pad, which hides
+            // the stand-in.
+            if slot == 0 {
+                pad.buttons |= super::auto_buttons();
+            }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            if focused() {
+            if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1655,6 +2233,16 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 down.extend(held);
+            }
+            // Outside the focus check: the keys feed the keyboard device and,
+            // with no pad connected, the stand-in pad (`State::poll`).
+            // Each button goes in as its stand-in key, which `fallback` maps
+            // back to the same pad button (Down is the pad's D-pad Down).
+            let auto = super::auto_buttons();
+            for &(vk, button) in &super::FALLBACK_BUTTONS {
+                if auto & button != 0 && !down.contains(&vk) {
+                    down.push(vk);
+                }
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1668,7 +2256,11 @@ mod host {
                 .collect()
         }
 
-        fn mouse(&mut self) -> MouseState {
+        fn mouse(&mut self) -> Option<MouseState> {
+            self.mouse.last_native
+        }
+
+        fn mouse_look(&mut self) -> MouseLookState {
             self.mouse.poll()
         }
 
@@ -1724,7 +2316,7 @@ mod host {
     }
 
     /// Returns the foreground window handle when it belongs to our process.
-    fn foreground_ours() -> Option<HWND> {
+    fn focused_window() -> Option<HWND> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -1735,11 +2327,6 @@ mod host {
             GetWindowThreadProcessId(hwnd, &mut process);
             (process == GetCurrentProcessId()).then_some(hwnd)
         }
-    }
-
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
-        foreground_ours().is_some()
     }
 
     #[test]
@@ -1779,7 +2366,8 @@ mod tests {
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
-        mouse: MouseState,
+        mouse: Option<MouseState>,
+        mouse_look: MouseLookState,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1792,10 +2380,12 @@ mod tests {
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
         }
-        fn mouse(&mut self) -> MouseState {
+        fn mouse(&mut self) -> Option<MouseState> {
             self.0.lock().unwrap().mouse
         }
-
+        fn mouse_look(&mut self) -> MouseLookState {
+            self.0.lock().unwrap().mouse_look
+        }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
@@ -1931,6 +2521,52 @@ mod tests {
     }
 
     #[test]
+    fn mouse_motion_clamps_to_client_and_resets_on_focus_loss() {
+        let mut previous = None;
+        for (point, delta) in [
+            (Some((50, 40)), (0, 0)),
+            (Some((30, 10)), (-20, -30)),
+            (Some((200, -5)), (69, -10)),
+            (Some((201, -8)), (0, 0)),
+            (None, (0, 0)),
+            (Some((7, 9)), (0, 0)),
+        ] {
+            let (cursor, motion) = mouse_delta(previous, point, (100, 80));
+            assert_eq!(motion, delta);
+            previous = cursor;
+        }
+    }
+
+    #[test]
+    fn mouse_readings_and_callbacks_in_both_pad_modes() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            let log = Log::default();
+            register(hub, MOUSE_KIND, 2, &log);
+            let sample = MouseState {
+                buttons: 5,
+                position_x: -3,
+                ..Default::default()
+            };
+            host.lock().unwrap().mouse = Some(sample);
+            hub.poll();
+            let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
+            let get =
+                slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(r, 0x80);
+            let mut got = MouseState::default();
+            assert!(get(r, &mut got));
+            assert_eq!(got, sample);
+            release(r);
+
+            host.lock().unwrap().mouse = None;
+            hub.poll();
+            assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+            assert!(hub.state().slots[MOUSE].history.is_empty());
+            assert_eq!(*log.lock().unwrap(), [(MOUSE, 3, 0), (MOUSE, 0, 3)]);
+        }
+    }
+
+    #[test]
     fn pads_connect_report_and_disconnect() {
         let (hub, host) = fake();
         let log = Log::default();
@@ -2000,9 +2636,9 @@ mod tests {
 
         let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(0x20), key(b'F')];
         host.lock().unwrap().keys = keys.clone();
-        host.lock().unwrap().mouse = MouseState {
+        host.lock().unwrap().mouse_look = MouseLookState {
             left_button: true,
-            ..MouseState::default()
+            ..MouseLookState::default()
         };
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -2045,12 +2681,12 @@ mod tests {
         assert!(ry_inv > 0.5);
 
         let (hub, host) = fake();
-        host.lock().unwrap().mouse = MouseState {
+        host.lock().unwrap().mouse_look = MouseLookState {
             right_x: 0.75,
             right_y: -0.4,
             left_button: true,
             right_button: true,
-            ..MouseState::default()
+            ..MouseLookState::default()
         };
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
@@ -2069,12 +2705,12 @@ mod tests {
 
     #[test]
     fn diagonal_wasd_is_unit_normalized_and_walk_scales_stick() {
-        let diag = fallback(&[key(b'W'), key(b'D')], MouseState::default());
+        let diag = fallback(&[key(b'W'), key(b'D')], MouseLookState::default());
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
         assert!((diag.left_x - inv_sqrt2).abs() < 1e-5 && (diag.left_y - inv_sqrt2).abs() < 1e-5);
         let walk = fallback(
             &[key(b'W'), key(b'D')],
-            MouseState { walk_mode: true, ..MouseState::default() },
+            MouseLookState { walk_mode: true, ..MouseLookState::default() },
         );
         assert!((walk.left_x - inv_sqrt2 * 0.45).abs() < 1e-5);
         assert!((walk.left_y - inv_sqrt2 * 0.45).abs() < 1e-5);
@@ -2084,10 +2720,10 @@ mod tests {
     fn drive_mode_maps_ws_to_triggers_space_to_handbrake_and_lmb_to_driveby() {
         let p = fallback(
             &[key(b'W'), key(b'A'), key(0x20), key(b'Q'), key(0xA2)],
-            MouseState {
+            MouseLookState {
                 left_button: true,
                 drive_mode: true,
-                ..MouseState::default()
+                ..MouseLookState::default()
             },
         );
         assert_eq!(p.right_trigger, 1.0);
@@ -2099,7 +2735,7 @@ mod tests {
 
         let brake = fallback(
             &[key(b'S')],
-            MouseState { drive_mode: true, ..MouseState::default() },
+            MouseLookState { drive_mode: true, ..MouseLookState::default() },
         );
         assert_eq!(brake.left_trigger, 1.0);
         assert_eq!(brake.right_trigger, 0.0);
@@ -2109,12 +2745,12 @@ mod tests {
     fn mouse_side_middle_buttons_wheel_and_pc_keys_map_to_pad() {
         let p = fallback(
             &[key(0xA4), key(b'G'), key(b'T'), key(b'M')],
-            MouseState {
+            MouseLookState {
                 middle_button: true,
                 xbutton1: true,
                 xbutton2: true,
                 wheel_dir: -1,
-                ..MouseState::default()
+                ..MouseLookState::default()
             },
         );
         assert_eq!(
@@ -2148,7 +2784,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
         let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
             Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
+            _ => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();
@@ -2273,5 +2909,132 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn auto_a_holds_a_quarter_second_in_every_four() {
+        let at = |ms| auto_a_pressed(Duration::from_millis(ms), 10);
+        assert!(at(0) && at(249) && at(4000) && at(8249));
+        assert!(!at(250) && !at(3999) && !at(4250));
+        // Off after the window, and when the switch is 0.
+        assert!(!at(12_000) && !at(10_000));
+        assert!(!auto_a_pressed(Duration::ZERO, 0));
+    }
+
+    /// Runs a script over `until` ms in 10 ms polls with `draws(ms)` on the
+    /// screen: the taps begun (when, buttons), the buttons held at each poll,
+    /// and what it said.
+    fn run(script: &str, start: u64, gap: u64, until: u64, draws: impl Fn(u64) -> u32) -> (Script, Vec<u32>) {
+        let (steps, bad) = parse_script(script);
+        assert!(bad.is_empty(), "{bad:?}");
+        let mut s = Script::new(steps, start, gap);
+        let held = (0..=until / 10).map(|i| s.advance(i * 10, draws(i * 10))).collect();
+        (s, held)
+    }
+
+    /// The taps of a timed script, without running it to the end.
+    fn taps(script: &str, start: u64, gap: u64) -> Vec<(u64, u32)> {
+        run(script, start, gap, 120_000, |_| 0).0.tapped
+    }
+
+    #[test]
+    fn auto_input_script_taps_waits_and_repeats() {
+        // Start 1 s, gap 400: A at 1000, wait 3 s, Down x3 from 4500.
+        let (s, held) = run("A, w3, Downx3, w0.5, lb", 1000, 400, 100_000, |_| 0);
+        let froms: Vec<u64> = s.tapped.iter().map(|t| t.0).collect();
+        assert_eq!(froms, [1000, 4500, 5000, 5500, 6500]);
+        let at = |ms: usize| held[ms / 10];
+        assert_eq!((at(990), at(1000), at(1090), at(1100)), (0, A, A, 0));
+        assert_eq!((at(4500), at(5050), at(5550), at(5600)), (DOWN, DOWN, DOWN, 0));
+        assert_eq!(at(6550), LEFT_SHOULDER);
+        assert_eq!(at(100_000), 0);
+    }
+
+    #[test]
+    fn auto_input_skips_malformed_steps() {
+        let (steps, bad) = parse_script("Jump,A,wx,w-1,Downx,,@x,@-2,Startx2,rep(A,0,d>1),rep(Q,1,d>1),d=3");
+        assert_eq!(bad, ["Jump", "wx", "w-1", "Downx", "@x", "@-2", "rep(A,0,d>1)", "rep(Q,1,d>1)", "d=3"]);
+        assert_eq!(steps, [Step::Tap(A), Step::Tap(MENU), Step::Tap(MENU)]);
+        let t = taps("A,Startx2", 0, 0);
+        assert_eq!(t.iter().map(|t| t.1).collect::<Vec<_>>(), [A, MENU, MENU]);
+        assert_eq!(t[2].0, 2 * TAP_MS);
+    }
+
+    #[test]
+    fn auto_input_replays_the_recorded_start() {
+        let script = "@7.6,A,@8.9,A,@9.1,A,@9.3,A,@9.5,A,@24,A,@24.4,A,@24.9,A,@26.1,A,@27.3,A,@28.5,Down,@29.4,Down,@34,Down,@34.35,A,@35.65,A,@36.2,Down,@36.55,A,@36.9,Down,@37.35,A";
+        // The start offset does not move `@` times; the gap does not apply.
+        let (s, held) = run(script, 0, 400, 40_000, |_| 0);
+        let expected = [
+            (7600, A), (8900, A), (9100, A), (9300, A), (9500, A),
+            (24000, A), (24400, A), (24900, A), (26100, A), (27300, A),
+            (28500, DOWN), (29400, DOWN), (34000, DOWN), (34350, A), (35650, A),
+            (36200, DOWN), (36550, A), (36900, DOWN), (37350, A),
+        ];
+        assert_eq!(s.tapped, expected);
+        assert_eq!(held[34_400 / 10], A);
+        assert_eq!(held[34_460 / 10], 0);
+        // Aliases and an `@` already past.
+        assert_eq!(taps("Enter,@0,ArrowDown", 0, 400), [(0, A), (100, DOWN)]);
+    }
+
+    #[test]
+    fn auto_input_parses_the_screen_script() {
+        let (steps, bad) = parse_script("@7,rep(A,1.5,d>=20),w0.8,Down,Down,d>=40,w0.8,Down,A,w1.2,A,Down,A,Down,A");
+        assert!(bad.is_empty(), "{bad:?}");
+        let ge = |n| Cond { text: format!("d>={n}"), op: Op::Ge, n };
+        assert_eq!(
+            steps,
+            [
+                Step::At(7000),
+                Step::Repeat(A, 1500, ge(20)),
+                Step::Wait(800),
+                Step::Tap(DOWN),
+                Step::Tap(DOWN),
+                Step::Until(ge(40)),
+                Step::Wait(800),
+                Step::Tap(DOWN),
+                Step::Tap(A),
+                Step::Wait(1200),
+                Step::Tap(A),
+                Step::Tap(DOWN),
+                Step::Tap(A),
+                Step::Tap(DOWN),
+                Step::Tap(A),
+            ]
+        );
+        assert_eq!(parse_script("d<5").0, [Step::Until(Cond { text: "d<5".into(), op: Op::Lt, n: 5 })]);
+    }
+
+    #[test]
+    fn a_screen_wait_holds_until_the_count_held_for_half_a_second() {
+        // 40 draws from 2 s, a dip at 2.2 s, then 40 again from 2.3 s.
+        let draws = |ms: u64| if (2000..2200).contains(&ms) || ms >= 2300 { 40 } else { 5 };
+        let (s, held) = run("d>=40,A", 0, 400, 5000, draws);
+        // Held since 2.3 s: the wait ends at 2.8 s, and A is tapped then.
+        assert_eq!(s.tapped, [(2800, A)]);
+        assert_eq!(held[2790 / 10], 0);
+        assert_eq!(held[2800 / 10], A);
+    }
+
+    #[test]
+    fn a_repeat_stops_tapping_once_the_screen_changed() {
+        // The menu shows 25 draws from 4.05 s on.
+        let draws = |ms: u64| if ms >= 4050 { 25 } else { 4 };
+        let (s, _) = run("rep(A,1.5,d>=20),Down", 0, 400, 10_000, draws);
+        // A at 0, 1.5, 3 s; none at 4.5 s (the screen changed at 4.05 s);
+        // the condition held from then for 500 ms, so Down at 4.55 s.
+        assert_eq!(s.tapped, [(0, A), (1500, A), (3000, A), (4550, DOWN)]);
+    }
+
+    #[test]
+    fn a_wait_that_never_ends_stops_the_script() {
+        let (mut s, _) = run("A,d>=40,B", 0, 400, GIVE_UP_MS + 1000, |_| 5);
+        assert!(s.stopped);
+        assert_eq!(s.tapped, [(0, A)]);
+        assert_eq!(s.said, [(true, "gave up waiting for d>=40".to_owned())]);
+        // No further presses.
+        assert_eq!(s.advance(GIVE_UP_MS + 5000, 100), 0);
+        assert_eq!(s.tapped.len(), 1);
     }
 }

@@ -255,6 +255,67 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// (Fox T, foxhound 7fa0e95) Whether the pipeline this thread makes has
+    /// static samplers ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (Fox T, port of foxhound 7fa0e95) The pipelines this thread makes while
+/// the guard lives have static samplers (`samplers`). With
+/// `VICTORY_SAMPLERS_MADE=1` (default off) they are made every run, never
+/// loaded from or stored in the library.
+///
+/// Why (foxhound's measurement on a 4070 SUPER, `examples/lut3d_probe.rs` there):
+/// the driver keeps static samplers in a table of its own and compiles their
+/// places in that table into the pipeline. A pipeline loaded from the library
+/// in another process keeps the places of the process that stored it; where
+/// that process made static samplers in another order, they are other
+/// samplers (other filters, address modes, levels, comparisons). Their case:
+/// PS_CompositeNMB loaded so read its colour-grading tables unfiltered,
+/// posterized light (bands); made in the run, smooth.
+/// shortcut: such pipelines are compiled every run (the driver's own cache
+/// keeps that quick).
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers))
+}
+
+/// See [`with_static_samplers`]; the setting before it comes back on drop.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// `VICTORY_SAMPLERS_MADE=0` re-enables loading static-sampler PSOs from the
+/// pipeline library; default ON (compile per run) because NVIDIA bakes static
+/// sampler table indices into library blobs, causing run-to-run wrong sampler
+/// bindings (black/charcoal faces and posterized lighting).
+fn samplers_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_none_or(|v| v != "0"))
+}
+
+/// Pipelines with static samplers: loaded from the library (each one may read
+/// through other samplers than its own), made, made because of the switch.
+static WITH_SAMPLERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SAMPLERS_SAID: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// For the frame lines: the counts since the start, when they changed.
+pub(crate) fn samplers_line() {
+    let v: [u64; 3] = std::array::from_fn(|i| WITH_SAMPLERS[i].load(Ordering::Relaxed));
+    let sum = v[0] << 42 ^ v[1] << 21 ^ v[2];
+    if SAMPLERS_SAID.swap(sum, Ordering::Relaxed) == sum {
+        return;
+    }
+    tracing::info!(
+        "pipelines with static samplers since the start (VICTORY_SAMPLERS_MADE={}): {} loaded from the library (may sample through another run's samplers), {} made, of them {} kept out of the library by the switch",
+        u8::from(samplers_made()),
+        v[0],
+        v[1] + v[2],
+        v[2],
+    );
 }
 
 /// Names the pipeline this thread makes next.
@@ -535,8 +596,12 @@ pub(crate) fn pipeline(
         last
     };
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let samplers = STATIC_SAMPLERS.get();
+    let Some(library) = library().filter(|_| !(samplers && samplers_made())) else {
         MADE.fetch_add(1, Ordering::Relaxed);
+        if samplers {
+            WITH_SAMPLERS[if samplers_made() { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+        }
         return make_retry();
     };
     let began = std::time::Instant::now();
@@ -552,6 +617,9 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            if samplers {
+                WITH_SAMPLERS[0].fetch_add(1, Ordering::Relaxed);
+            }
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -566,6 +634,9 @@ pub(crate) fn pipeline(
         make_retry()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
+    if samplers {
+        WITH_SAMPLERS[1].fetch_add(1, Ordering::Relaxed);
+    }
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -584,14 +655,56 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// When [`save`] last wrote (or looked at writing) the library.
+static LAST_SAVE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// A save running on [`save_due`]'s thread.
+static SAVING_NOW: AtomicBool = AtomicBool::new(false);
+
+/// (Fox port C, from victory-dev; `VICTORY_LIBRARY_SAVE_S`, default 0 =
+/// cool_fox's behaviour; ours ran 10; A/B candidate) Called once a second by the host's sweep: a library with
+/// pipelines not yet written is saved on a thread of its own once that many
+/// seconds passed since the last save. Without it a save came only from a
+/// pipeline worker after a make, at most every 20 s, and at a clean exit:
+/// pipelines made in the last 20 s before the watchdog ends a run were never
+/// written (run-49: 18 made at 355 s, last save 341 s, run ended at 360 s;
+/// the next run made them again, 3.7 s of waits in one frame).
+pub(crate) fn save_due() {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let secs = *S.get_or_init(|| {
+        let s = std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64);
+        tracing::info!(
+            "host pipeline library: written {} (VICTORY_LIBRARY_SAVE_S={s})",
+            if s == 0 { "by the workers at most every 20 s and at exit, as before" } else { "when pipelines wait to be written and the last save is that many seconds old" }
+        );
+        s
+    });
+    let pending = library().map_or(0, |l| l.added.load(Ordering::Relaxed));
+    if secs == 0 || pending == 0 && !USED_CHANGED.load(Ordering::Relaxed) {
+        return;
+    }
+    if LAST_SAVE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(secs)) {
+        return;
+    }
+    if SAVING_NOW.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let work = || {
+        save(true);
+        SAVING_NOW.store(false, Ordering::Relaxed);
+    };
+    if std::thread::Builder::new().name("victory-library-save".into()).spawn(work).is_err() {
+        SAVING_NOW.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST_SAVE.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
             return;
         }

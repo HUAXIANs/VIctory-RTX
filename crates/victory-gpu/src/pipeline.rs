@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    pub(super) container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -239,7 +239,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, host.table_reads.as_deref());
     Ok(Translated {
         host,
         threads,
@@ -344,6 +344,17 @@ pub(crate) fn needs_rays(this: This) -> bool {
         return false;
     }
     !this.is_null() && pipeline(this).shaders.iter().any(|s| s.needs_rays)
+}
+
+/// (Fox T, diagnostics) The name the pass times (`VICTORY_PASS_TIMES`) sum
+/// the title pipeline `this`'s draws and dispatches under.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn label(this: This) -> Arc<str> {
+    if this.is_null() {
+        return Arc::from("no pipeline");
+    }
+    let p = pipeline(this);
+    p.host.label(p.builder)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -498,10 +509,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
-/// As [`host_pipeline`], for a draw into render target and depth views of
-/// `bound`: if a bound RTV has another format than the title's pipeline
-/// declares for its slot (`host::formats_differ`), returns the host pipeline
-/// of the same shaders and state made for the bound formats.
+/// (fxceless a35c557) As [`host_pipeline`], for a draw into render target and depth views
+/// of the formats `bound`: if a bound view has another format than the title's pipeline
+/// declares for its slot (`host::formats_differ`), the host pipeline of the same shaders
+/// and state made for the bound formats (`make::for_formats`). A draw whose views are as
+/// declared pays one comparison of nine words.
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
@@ -514,6 +526,11 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
     make::ready(p)
 }
 
+/// Pipelines made again for the formats bound at their draw, since the start.
+#[cfg(windows)]
+pub(crate) fn variants_made() -> u64 {
+    make::VARIANTS.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
@@ -621,13 +638,36 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+        skipped_shader(p).map(|hash| format!("skipped shader {hash}")).or_else(|| {
+            let why = make::missing(&p.host);
+            if why.is_some() {
+                make::note_dropped(&p.host);
+            }
+            why
+        })
     };
     if let Some(why) = why {
         note_why(why);
     }
+}
+
+/// (Fox P, diagnostics) Counts a dispatch (`indirect`: an indirect one) of
+/// `this` run or dropped, if it is of a program left out by name.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_family(this: This, indirect: bool, ran: bool) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(f) = pipeline(this).host.family {
+        make::FAMILY_RUNS[f][usize::from(indirect) * 2 + usize::from(!ran)]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// (Fox P, diagnostics) The pending-pipelines lines (`make::report`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn pending_report(frames: f64) {
+    make::report(frames);
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
@@ -667,6 +707,9 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    // (C3, `VICTORY_PIPELINE_METHODS`) After a failed 0x1c8 / 0x218 call.
+    #[cfg(windows)]
+    crate::device::methods::made(shaders.iter().any(|s| s.stage == "compute"));
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
@@ -830,6 +873,8 @@ pub(crate) extern "system" fn create_stream(
         };
         at += size;
     }
+    #[cfg(windows)]
+    graphics.integer_targets_unblended();
     hand_out(
         shaders,
         #[cfg(windows)]
@@ -861,7 +906,7 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
-mod library;
+pub(crate) mod library;
 #[cfg(windows)]
 mod make;
 
@@ -870,6 +915,8 @@ mod make;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+    // (Fox port C, `VICTORY_LIBRARY_SAVE_S`) Pipelines waiting to be written.
+    library::save_due();
 }
 
 /// The pipeline library's part of the report when the host device is

@@ -54,7 +54,15 @@ fn build() -> [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        // One bump for the unified RTX 5070 Ti + Scarlett/Yaekai translator
+        // (paired form, halves, NaN guard, d16 bits, early depth, portable twins):
+        // the entry gained `half_views` and `table_reads`, so old entries are ignored.
+        let mut bytes = b"victory shader cache key rtx5070ti-fox 1\0".to_vec();
+        bytes.extend_from_slice(env!("VICTORY_TRANSLATOR").as_bytes());
+        // Every `VICTORY_*` switch the translator reads, by its own list
+        // (`victory_shader::emit::switch_fingerprint`): a switch that changes the
+        // output keys its translations apart without being named below.
+        bytes.extend_from_slice(&victory_shader::emit::switch_fingerprint());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -120,6 +128,147 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
+}
+
+/// Whether mesh pipelines link their MS and optional PS stages to strip unused vertex
+/// outputs (and unread pixel inputs) before PSO creation (`VICTORY_LINK_MESH=0`: off).
+fn link_mesh_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LINK_MESH").is_none_or(|v| v != "0"))
+}
+
+const LINKED_MAGIC: &[u8; 4] = b"VLM1";
+
+fn encode_linked(ms: &HostShader, ps: Option<&HostShader>) -> Vec<u8> {
+    let mut out = LINKED_MAGIC.to_vec();
+    let ms_bytes = encode(ms);
+    out.extend((ms_bytes.len() as u32).to_le_bytes());
+    out.extend(&ms_bytes);
+    match ps {
+        Some(p) => {
+            out.push(1);
+            let ps_bytes = encode(p);
+            out.extend((ps_bytes.len() as u32).to_le_bytes());
+            out.extend(&ps_bytes);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn decode_linked(bytes: &[u8]) -> Option<(HostShader, Option<HostShader>)> {
+    if bytes.get(..4)? != LINKED_MAGIC {
+        return None;
+    }
+    let mut rest = &bytes[4..];
+    let take_u32 = |s: &mut &[u8]| -> Option<u32> {
+        let (h, t) = s.split_at_checked(4)?;
+        *s = t;
+        Some(u32::from_le_bytes(h.try_into().ok()?))
+    };
+    let ms_len = take_u32(&mut rest)? as usize;
+    let (ms_bytes, after_ms) = rest.split_at_checked(ms_len)?;
+    rest = after_ms;
+    let ms = decode(ms_bytes)?;
+    let (&has_ps, after_flag) = rest.split_first()?;
+    rest = after_flag;
+    let ps = match has_ps {
+        0 => None,
+        1 => {
+            let ps_len = take_u32(&mut rest)? as usize;
+            let (ps_bytes, tail) = rest.split_at_checked(ps_len)?;
+            rest = tail;
+            Some(decode(ps_bytes)?)
+        }
+        _ => return None,
+    };
+    rest.is_empty().then_some((ms, ps))
+}
+
+/// Returns linked `(ms, ps)` DXIL for a mesh pipeline when unused vertex outputs can be
+/// stripped (or `None` when nothing can be pruned or linking is disabled). Cached on disk
+/// alongside regular shader translations.
+pub(crate) fn linked_mesh(
+    ms_container: &[u8],
+    ms: &HostShader,
+    ps: Option<(&[u8], &HostShader)>,
+) -> Option<(HostShader, Option<HostShader>)> {
+    if !link_mesh_on() {
+        return None;
+    }
+    // Fast header-only check: skips disk cache and re-translation when no outputs are dead.
+    let _ = victory_shader::emit::link_mesh_needs(ms, ps.map(|(_, p)| p)).ok()??;
+
+    let run = || victory_shader::emit::link_mesh_pipeline(ms_container, ms, ps).ok().flatten();
+    let Some(cache) = CACHE.get() else {
+        return run();
+    };
+
+    // Content-addressed key: translator build fingerprint + MS hash + optional PS hash.
+    let mut key = Vec::with_capacity(32 + 4 + 32 + 32);
+    key.extend_from_slice(&build());
+    key.extend_from_slice(LINKED_MAGIC);
+    key.extend_from_slice(blake3::hash(ms_container).as_bytes());
+    if let Some((ps_c, _)) = ps {
+        key.extend_from_slice(blake3::hash(ps_c).as_bytes());
+    }
+
+    struct LinkConvert<'a> {
+        ms_container: &'a [u8],
+        ms: &'a HostShader,
+        ps: Option<(&'a [u8], &'a HostShader)>,
+        made: std::sync::Mutex<Option<Option<(HostShader, Option<HostShader>)>>>,
+    }
+    impl Converter for LinkConvert<'_> {
+        fn id(&self) -> &'static str {
+            "linked-mesh.dxil"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let linked = victory_shader::emit::link_mesh_pipeline(self.ms_container, self.ms, self.ps)
+                .map_err(|e| anyhow::Error::msg(e.to_string()))?;
+            let bytes = match &linked {
+                Some((lms, lps)) => encode_linked(lms, lps.as_ref()),
+                None => b"VLM0".to_vec(),
+            };
+            *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(linked);
+            Ok(bytes)
+        }
+    }
+
+    let converter = LinkConvert {
+        ms_container,
+        ms,
+        ps,
+        made: std::sync::Mutex::new(None),
+    };
+    let take_made = || converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for _ in 0..2 {
+        let path = match cache.get_or_convert(&converter, &key) {
+            Ok(path) => path,
+            Err(_) => {
+                if let Some(res) = take_made() {
+                    return res;
+                }
+                return run();
+            }
+        };
+        if let Some(res) = take_made() {
+            return res;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes == b"VLM0" {
+                return None;
+            }
+            if let Some(pair) = decode_linked(&bytes) {
+                return Some(pair);
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    run()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -294,6 +443,23 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // (fxceless #927, portB) The table places the shader moves halves through.
+    word(&mut out, s.half_views.len() as u32);
+    for &(slot, dword) in &s.half_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
+    // (Fox T, `VICTORY_TABLE_NAMED_ONLY`) The table descriptors the code reads; u32::MAX: not known.
+    match &s.table_reads {
+        None => word(&mut out, u32::MAX),
+        Some(reads) => {
+            word(&mut out, reads.len() as u32);
+            for &(slot, k) in reads {
+                word(&mut out, u32::from(slot));
+                word(&mut out, k);
+            }
+        }
+    }
     out
 }
 
@@ -362,6 +528,21 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.word()?;
+    let table_reads = if n == u32::MAX {
+        None
+    } else {
+        let mut reads = Vec::with_capacity((n as usize).min(1024));
+        for _ in 0..n {
+            reads.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+        Some(reads)
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -372,6 +553,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        half_views,
+        table_reads,
     })
 }
 
@@ -406,6 +589,8 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            half_views: vec![(0, 8), (4, 0)],
+            table_reads: Some(vec![(1, 0), (1, 3), (2, u32::MAX)]),
         }
     }
 

@@ -29,6 +29,14 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 250;
+/// (Fox T, diagnostics meter `VICTORY_BVH_WALK=1`) The root UAV `u<SLOT_WALK>` in
+/// [`ROOT_CBV_SPACE`]: [`WALK_SLOTS`] dwords, one per thread of a dispatch (its
+/// `SV_DispatchThreadID` x + 4096 y, modulo the slots); each ray-tracing node test a
+/// thread runs adds 1 (a box node) or 0x10000 (a triangle) to its dword. The host reads
+/// the buffer back after each dispatch that has it.
+pub const SLOT_WALK: u8 = 249;
+/// Dwords of the [`SLOT_WALK`] buffer.
+pub const WALK_SLOTS: u32 = 1 << 22;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -130,11 +138,35 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// (Fox T, `VICTORY_NAN_METER=1`) `RootType::Other` code of a user-data dword
+/// the host sets: the program's place in the [`SLOT_NAN`] buffer.
+pub const USER_NAN_SLOT: u32 = 0x107;
+/// (Fox T, `VICTORY_PROBE_RAYS=1`) `RootType::Other` code of a user-data dword
+/// the host sets: nonzero while the title's ray-tracing structures are not
+/// built (the structure builder is off). A node test then answers as for a
+/// structure with nothing in it.
+pub const USER_BVH_EMPTY: u32 = 0x108;
+/// (Fox T, `VICTORY_NAN_METER=1`) The root UAV `u<SLOT_NAN>` in
+/// [`ROOT_CBV_SPACE`]: per program ([`USER_NAN_SLOT`]) four dwords: NaNs and
+/// infinities stored through typed views (images, typed buffers), NaNs and
+/// infinities exported to float colour targets. Counted where they are made,
+/// before any guard.
+pub const SLOT_NAN: u8 = 248;
+/// Programs the [`SLOT_NAN`] buffer has room for.
+pub const NAN_SLOTS: u32 = 1 << 14;
+/// (Fox T, `VICTORY_NAN_ORIGIN`) After the programs' counts, per program named
+/// there (by its code's tag, [`code_tag`]), one dword per instruction dword of
+/// its code: how many float results that instruction made that are NaN.
+pub const NAN_ORIGIN_DWORDS: u32 = 1 << 14;
+/// Programs `VICTORY_NAN_ORIGIN` can name.
+pub const NAN_ORIGINS: u32 = 4;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
-    pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// ForceEarlyDepthStencil (`[earlydepthstencil]`; no `SFI0` bit).
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const DOUBLES: u64 = 1 << 2;
+    pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -623,6 +655,7 @@ impl Shader {
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::DOUBLES, used.doubles),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),

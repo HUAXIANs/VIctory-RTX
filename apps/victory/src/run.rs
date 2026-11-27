@@ -168,6 +168,25 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
+        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+        match title_rate(ms, asked.as_deref()) {
+            Some(rate) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                println!(
+                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                    SITES.len(),
+                    title_interval_us(rate, false)
+                );
+            }
+            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -188,6 +207,16 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // (Fox port A) The title-code hooks of `VICTORY_READBACK_SET`,
+    // `VICTORY_READBACK_LOCKS`, `VICTORY_STREAM_METER`, `VICTORY_CHUNK_METER`,
+    // `VICTORY_CHUNK_COUNT` (all off unless asked for).
+    // SAFETY: the mapped title image, none of whose code has run yet.
+    #[cfg(windows)]
+    unsafe { victory_hle::readback::install(image.base()) };
+    // (Coder H, F23) `VICTORY_LOCK_METER`: after the read-back hooks (they own the unlock with VICTORY_READBACK_LOCKS=1).
+    // SAFETY: as above.
+    #[cfg(windows)]
+    unsafe { victory_hle::lockhook::install(image.base()) };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

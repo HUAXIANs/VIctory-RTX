@@ -12,6 +12,12 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+#[cfg(windows)]
+pub mod readback;
+#[cfg(windows)]
+pub mod chunkmeter;
+#[cfg(windows)]
+pub mod lockhook; // (coder H) F23 engine buffer lock hooks (VICTORY_LOCK_METER)
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;

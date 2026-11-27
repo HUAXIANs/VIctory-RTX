@@ -42,9 +42,6 @@ pub(crate) struct Pending {
     key: String,
     used: AtomicBool,
     /// The formats its state declares for what a draw draws into (zeros without graphics state).
-    pub(crate) formats: TargetFormats,
-    /// Chain of variant pipelines made for other bound RTV formats ([`for_formats`]).
-    variant: OnceLock<Arc<Pending>>,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -52,6 +49,24 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// (Fox P) Which of the programs left out by name ([`FAMILIES`]) it is
+    /// one of, made or not: for the per-frame counters.
+    pub(crate) family: Option<usize>,
+    /// (Fox P, diagnostics) When it was first queued, its draws and
+    /// dispatches dropped since the last report, and whether the report
+    /// already follows it ([`note_dropped`]).
+    queued_at: OnceLock<Instant>,
+    drops: AtomicU64,
+    followed: AtomicBool,
+    /// (fxceless a35c557) The formats its state declares for what a draw draws into
+    /// (zeros without a graphics state), and the same shaders and state for other formats
+    /// bound at a draw ([`for_formats`]): a chain, one link per set of formats met.
+    pub(crate) formats: TargetFormats,
+    variant: OnceLock<Arc<Pending>>,
+    /// (Fox T, diagnostics) Its programs' names for the pass times
+    /// (`VICTORY_PASS_TIMES`), made on first use ([`Pending::label`]).
+    #[cfg(feature = "diagnostics")]
+    label: OnceLock<Arc<str>>,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -60,19 +75,54 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+/// (Fox P) The programs [`left_out`] leaves out by name, the only such list in
+/// this tree: one per material (`billboard_nobump:CS_RaytracingResolve_*`,
+/// `cloth_default:...`; ~1,000) that shades the hits of the title's rays, and
+/// the screen probes' program that activates their rays.
+pub(crate) const FAMILIES: [&str; 2] = ["CS_RaytracingResolve", "CS_ScreenProbes_ActivateRays"];
+
+/// (Fox P, diagnostics) Per family: dispatches run, dropped; indirect ones
+/// run, dropped; since the last report.
+#[cfg(feature = "diagnostics")]
+pub(crate) static FAMILY_RUNS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+
+fn family(shaders: &[Arc<Shader>]) -> Option<usize> {
+    FAMILIES.iter().position(|name| named(shaders, name.as_bytes()))
+}
+
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("VICTORY_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    })
+}
+
+fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static str> {
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+        return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return false;
-        }
         // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
         // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
-        std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
+        let skip = !builder && std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0");
+        tracing::info!(
+            left_out = skip,
+            builder,
+            "programs left out by name: CS_RaytracingResolve (shades the hits of the title's rays, one per material) \
+             is left out while the ray-tracing structure builder is off (VICTORY_BVH_BUILDER=1 or VICTORY_RT_RESOLVE=1: made); \
+             its dispatches count as 'left out by name', not 'being made'"
+        );
+        skip
     });
-    if skip_rt && named(shaders, b"CS_RaytracingResolve") {
-        return Some("shades ray-tracing hits without BVH, left out");
+    if skip_rt && family == Some(0) {
+        return Some("shades ray-tracing hits without BVH, left out (VICTORY_RT_RESOLVE=1: made)");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
@@ -80,18 +130,29 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         if builder {
             return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
         }
+        // (Fox T) `VICTORY_PROBE_RAYS=1`: made, against empty structures.
+        if victory_shader::emit::probe_rays() {
+            return false;
+        }
         std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
     });
-    if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
-        return Some("ray activation shader without BVH, left out");
+    if skip_activate && family == Some(1) {
+        return Some("ray activation shader without BVH, left out (VICTORY_ACTIVATE_RAYS=1: made)");
     }
     None
 }
 
-/// Confirmed first-scene producers. Prepare these at creation even on a cold
-/// launch so cutscene lighting, tiling, ambient GI stand-in, and bakes never
-/// miss their first frame.
+/// Confirmed first-scene / core SSS / bake producers. Prepared early at
+/// creation on the high-priority `screen` queue so cutscene skin SSS resolve
+/// (`PS_SSSResolve`), LUT baking, ambient GI stand-in, and skin bakes never
+/// sit behind hundreds of cold background pipelines or drop their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
+    const ESSENTIAL_NAMES: [&[u8]; 4] = [
+        b"CS_BakeLUT",
+        b"PS_SSSResolve",
+        b"PS_CompositeNMB",
+        b"CS_GenerateMaterialMasks",
+    ];
     shaders.iter().any(|s| {
         s.ambient.is_some()
             || s.draws_sky
@@ -106,7 +167,9 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
             )
             || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
             || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&s.hash.as_str())
-            || (s.stage == "compute" && s.container.windows(b"CS_BakeLUT".len()).any(|w| w == b"CS_BakeLUT"))
+            || ESSENTIAL_NAMES
+                .iter()
+                .any(|name| s.container.windows(name.len()).any(|w| w == *name))
     })
 }
 
@@ -128,10 +191,14 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let left_out = left_out(&shaders);
-        let formats = graphics.as_ref().map_or([0; 9], |g| g.formats());
+        let family = family(&shaders);
+        let left_out = left_out(&shaders, family);
         Pending {
-            formats,
+            family,
+            queued_at: OnceLock::new(),
+            drops: AtomicU64::new(0),
+            followed: AtomicBool::new(false),
+            formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
             screen,
             scene_input,
@@ -143,7 +210,28 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            label: OnceLock::new(),
         }
+    }
+
+    /// (Fox T, diagnostics) What the pass times call it: each stage's
+    /// program name as its container carries it (`group:CS_Name_hash`), or
+    /// the stage and hash where it carries none; `builder` puts
+    /// `bvh-builder` in front (the console's structure builder's stages).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn label(&self, builder: bool) -> Arc<str> {
+        self.label
+            .get_or_init(|| {
+                let parts: Vec<String> = self
+                    .shaders
+                    .iter()
+                    .map(|s| program_name(&s.container).unwrap_or_else(|| format!("{} {}", s.stage, s.hash)))
+                    .collect();
+                let text = parts.join(" + ");
+                Arc::from(if builder { format!("bvh-builder {text}") } else { text })
+            })
+            .clone()
     }
 
     pub(super) fn key(&self) -> &str {
@@ -155,6 +243,12 @@ impl Pending {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            // (Fox P) A creation that fails is final: `made` holds `None`
+            // (the reason was logged by `HostPipeline::new`), never "being made".
+            if made.is_none() {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+            MADE_RECENT.fetch_add(1, Ordering::Relaxed);
             made
         });
         let (lock, done) = &DONE;
@@ -167,8 +261,18 @@ impl Pending {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    // (Fox P) A pipeline left out by name is never queued and never made: it
+    // was counted as "being made" for whole runs (~600 dispatches a frame).
+    if let Some(why) = p.left_out {
+        return Some(format!("left out by name: {}", FAMILIES[p.family.unwrap_or(0)]) + ", " + why);
+    }
     match p.made.get() {
         Some(Some(_)) => None,
+        // (Fox P) Never queued: the draw went to a variant for its bound
+        // formats (`for_formats`), which is what is not there.
+        None if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED => {
+            Some("its variant for the bound render target formats is not there (VICTORY_TARGET_VARIANTS)".into())
+        }
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -231,6 +335,53 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// (fxceless a35c557) Pipelines made again for the formats bound at a draw, since the start.
+pub(crate) static VARIANTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a draw into views of other formats than its pipeline declares gets a host
+/// pipeline for those formats ([`for_formats`]); `VICTORY_TARGET_VARIANTS=0` sends such a
+/// draw with the title's pipeline, as before.
+fn variants_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_VARIANTS").is_none_or(|v| v != "0"))
+}
+
+/// (fxceless a35c557) The host pipeline for a draw with `p` into views of the formats
+/// `bound`, which `p` does not declare (`host::formats_differ`): that of the same shaders
+/// and state for those formats, a pipeline like the title's own (queued at its first draw,
+/// the draw dropped while it is not there, [`ready`]).
+#[cold]
+pub(crate) fn for_formats<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    match p.graphics.as_deref() {
+        Some(g) if variants_on() => ready(variant(p, g, &super::host::formats_for(&p.formats, bound))),
+        _ => ready(p),
+    }
+}
+
+/// The pipeline of `p`'s shaders and its state `g` for the formats `bound`: found in the
+/// chain that starts at `p`, or added to it (logged then, once per pipeline and formats).
+fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) -> &'a Arc<Pending> {
+    let mut at = p;
+    for _ in 0..64 {
+        let next = at.variant.get_or_init(|| {
+            let so_far = VARIANTS.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                pipeline = ?p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+                declared = ?p.formats,
+                bound = ?bound,
+                so_far,
+                "a pipeline is made again for the render target formats bound at its draw (eight render targets, then depth; VICTORY_TARGET_VARIANTS=0: the draw goes out with the title's pipeline)"
+            );
+            Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound)))))
+        });
+        if next.formats == *bound {
+            return next;
+        }
+        at = next;
+    }
+    p
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -247,51 +398,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
-}
-
-/// Pipelines made again for the formats bound at a draw, since the start.
-static VARIANTS: AtomicU64 = AtomicU64::new(0);
-
-/// Whether a draw into views of other formats than its pipeline declares gets a
-/// host pipeline variant (`VICTORY_TARGET_VARIANTS=0` disables).
-fn variants_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_VARIANTS").is_none_or(|v| v != "0"))
-}
-
-/// The host pipeline for a draw with `p` into views of `bound` when
-/// `host::formats_differ`: queues and caches a variant pipeline per bound format set.
-#[cold]
-pub(crate) fn for_formats<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
-    match p.graphics.as_deref() {
-        Some(g) if variants_on() => ready(variant(p, g, &super::host::formats_for(&p.formats, bound))),
-        _ => ready(p),
-    }
-}
-
-fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) -> &'a Arc<Pending> {
-    let mut at = p;
-    for _ in 0..64 {
-        let next = at.variant.get_or_init(|| {
-            let so_far = VARIANTS.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::info!(
-                pipeline = ?p.shaders,
-                declared = ?p.formats,
-                bound = ?bound,
-                so_far,
-                "a pipeline is made again for the render target formats bound at its draw (VICTORY_TARGET_VARIANTS=0 disables)"
-            );
-            Arc::new(Pending::new(
-                p.shaders.clone(),
-                Some(Box::new(g.with_formats(bound))),
-            ))
-        });
-        if next.formats == *bound {
-            return next;
-        }
-        at = next;
-    }
-    p
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -392,6 +498,7 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+    crate::framelog::add(crate::framelog::T::PipelineWaitUs, started.elapsed().as_micros() as u64);
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -428,11 +535,17 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// (Fox P, diagnostics) Every pipeline queued and not seen made yet by
+    /// [`report`].
+    #[cfg(feature = "diagnostics")]
+    all: Vec<Arc<Pending>>,
 }
 
 impl Queue {
     const fn new() -> Self {
         Self {
+            #[cfg(feature = "diagnostics")]
+            all: Vec::new(),
             screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
@@ -506,6 +619,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                let _ = p.queued_at.set(Instant::now());
+                queue.all.push(p.clone());
+            }
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -549,19 +667,22 @@ fn workers() -> bool {
         let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse().ok());
+        let limited_ram = crate::residency::limited_host_ram();
         let mut workers = worker_count_for(
             asked,
             std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
+            limited_ram,
         );
         // On high-core-count CPUs, 16+ simultaneous driver DXIL->SASS compiles
         // (`ptxas`) can spike 4-6 GiB of transient commit RAM during cold
-        // cache warm; cap the default to 6 unless explicitly overridden.
+        // cache warm; cap to 6 on limited-RAM hosts and 10 on spacious hosts
+        // unless explicitly overridden via VICTORY_PIPELINE_WORKERS.
         if asked.is_none() {
-            workers = workers.min(6);
+            workers = workers.min(if limited_ram { 6 } else { 10 });
         }
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        WORKERS.store((workers + screens) as u64, Ordering::Relaxed);
         for i in 0..workers + screens {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
@@ -579,7 +700,21 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
-                        p.make();
+                        BUSY.fetch_add(1, Ordering::Relaxed);
+                        // (Fox P) A creation that panics (translator or
+                        // driver wrapper) would end this worker and leave the
+                        // pipeline "being made" for good: it is made final
+                        // without a host pipeline instead, and said once.
+                        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
+                        if made.is_err() {
+                            FAILED.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(shaders = ?p.shaders, "a host pipeline's creation panicked: it goes without one");
+                            let _ = p.made.set(None);
+                            let (lock, done) = &DONE;
+                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            done.notify_all();
+                        }
+                        BUSY.fetch_sub(1, Ordering::Relaxed);
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -604,6 +739,151 @@ fn workers() -> bool {
 
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// (Fox P) Creations that ended without a host pipeline since the start;
+/// creations ended since the last [`report`]; workers making one now, of all.
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static MADE_RECENT: AtomicU64 = AtomicU64::new(0);
+static BUSY: AtomicU64 = AtomicU64::new(0);
+static WORKERS: AtomicU64 = AtomicU64::new(0);
+
+/// (Fox P, diagnostics) Pipelines whose draws or dispatches were dropped,
+/// followed by [`report`] until they are made and drop nothing.
+#[cfg(feature = "diagnostics")]
+static DROPPERS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
+/// (Fox P, diagnostics) Counts a draw or dispatch of `p` dropped for want of
+/// its host pipeline.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_dropped(p: &Arc<Pending>) {
+    p.drops.fetch_add(1, Ordering::Relaxed);
+    if !p.followed.load(Ordering::Relaxed) && !p.followed.swap(true, Ordering::Relaxed) {
+        DROPPERS.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
+    }
+}
+
+/// A program's name as its container carries it (`..._Wrapped`), if any.
+#[cfg(feature = "diagnostics")]
+fn program_name(container: &[u8]) -> Option<String> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    (at - start >= 4).then(|| String::from_utf8_lossy(&container[start..at]).into_owned())
+}
+
+/// What `p` is made of, for the report: stage, hash and name if known.
+#[cfg(feature = "diagnostics")]
+fn describe(p: &Pending) -> String {
+    let parts: Vec<String> = p
+        .shaders
+        .iter()
+        .map(|s| match program_name(&s.container) {
+            Some(name) => format!("{} {} {name}", s.stage, s.hash),
+            None => format!("{} {}", s.stage, s.hash),
+        })
+        .collect();
+    parts.join(" + ")
+}
+
+/// Where `p` stands, for the report.
+#[cfg(feature = "diagnostics")]
+fn state(p: &Pending) -> String {
+    if let Some(why) = p.left_out {
+        return format!("left out by name ({why})");
+    }
+    match p.made.get() {
+        Some(Some(_)) => "made".into(),
+        Some(None) => format!("failed: {}", missing(p).unwrap_or_default()),
+        None => match p.queue_state.load(Ordering::Relaxed) {
+            NOT_QUEUED => "never queued".into(),
+            EARLY => "queued early (no draw asked yet)".into(),
+            REQUESTED => "queued, asked for by a draw".into(),
+            _ => "compiling".into(),
+        },
+    }
+}
+
+/// (Fox P, diagnostics) The line on pipelines not there, for the frame
+/// lines (every few seconds, over `frames` frames): pending ones, failed
+/// ones, made of late, the queue and the workers; the ten pipelines whose
+/// draws and dispatches were dropped most; and the programs left out by name.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frames: f64) {
+    let frames = frames.max(1.0);
+    let now = Instant::now();
+    let age = |p: &Pending| p.queued_at.get().map_or(0.0, |t| now.duration_since(*t).as_secs_f64());
+    let (pending, requested, oldest, lengths) = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.all.retain(|p| p.made.get().is_none());
+        let requested = queue.all.iter().filter(|p| p.queue_state.load(Ordering::Relaxed) >= REQUESTED).count();
+        let oldest = queue.all.iter().map(|p| age(p)).fold(0.0, f64::max);
+        let lengths = [queue.screen.len(), queue.requested.len(), queue.early.len(), queue.slow.len()];
+        (queue.all.len(), requested, oldest, lengths)
+    };
+    let mut top: Vec<(u64, Arc<Pending>)> = {
+        let mut droppers = DROPPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut top = Vec::new();
+        droppers.retain(|p| {
+            let n = p.drops.swap(0, Ordering::Relaxed);
+            if n > 0 {
+                top.push((n, p.clone()));
+            }
+            let keep = n > 0 || !matches!(p.made.get(), Some(Some(_)));
+            if !keep {
+                p.followed.store(false, Ordering::Relaxed);
+            }
+            keep
+        });
+        top
+    };
+    top.sort_by(|a, b| b.0.cmp(&a.0));
+    let distinct = top.len();
+    let total: u64 = top.iter().map(|t| t.0).sum();
+    let shown: Vec<String> = top
+        .iter()
+        .take(10)
+        .map(|(n, p)| {
+            let pending_for = if p.made.get().is_none() && p.left_out.is_none() {
+                format!(", pending for {:.0} s", age(p))
+            } else {
+                String::new()
+            };
+            format!("[{} x {:.1}/frame, {}{pending_for}]", describe(p), *n as f64 / frames, state(p))
+        })
+        .collect();
+    tracing::info!(
+        "pipelines pending: {pending} distinct ({requested} asked for by a draw; oldest {oldest:.0} s), failed since the start: {}, \
+         made in the last {:.1} frames: {}, queue: screen {} asked {} early {} slow {}, workers busy {} of {}; \
+         draws and dispatches dropped per frame for want of a host pipeline: {:.1} of {distinct} pipelines, the most: {}",
+        FAILED.load(Ordering::Relaxed),
+        frames,
+        MADE_RECENT.swap(0, Ordering::Relaxed),
+        lengths[0],
+        lengths[1],
+        lengths[2],
+        lengths[3],
+        BUSY.load(Ordering::Relaxed),
+        WORKERS.load(Ordering::Relaxed),
+        total as f64 / frames,
+        if shown.is_empty() { "none".to_owned() } else { shown.join(" ") }
+    );
+    let families: Vec<String> = FAMILIES
+        .iter()
+        .zip(&FAMILY_RUNS)
+        .map(|(name, runs)| {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| runs[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            format!("{name}: dispatches run {a:.1} dropped {b:.1}, indirect run {c:.1} dropped {d:.1}")
+        })
+        .collect();
+    tracing::info!(
+        "programs left out by name, per frame: {} (VICTORY_RT_RESOLVE=1 / VICTORY_ACTIVATE_RAYS=1: made; both made with VICTORY_BVH_BUILDER=1 \
+         unless =0)",
+        families.join("; ")
+    );
+}
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
 /// the cache saved (at most every 20 s).
@@ -649,6 +929,34 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// (Fox P) A pipeline left out by name is told as such, never as
+    /// "being made"; one never queued names the variant.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn left_out_pipelines_are_not_being_made() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.left_out = Some("test");
+        p.family = Some(0);
+        let p = Arc::new(p);
+        assert!(ready(&p).is_none());
+        let why = missing(&p).unwrap();
+        assert!(why.starts_with("left out by name: CS_RaytracingResolve"), "{why}");
+        let q = Pending::new(Vec::new(), None);
+        assert!(missing(&q).unwrap().contains("variant"));
+        q.queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(missing(&q).unwrap(), "being made");
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn program_names_are_read_from_the_container() {
+        assert_eq!(
+            program_name(b"\0\x01billboard_nobump:CS_RaytracingResolve_a56bfb9c_Wrapped\0").as_deref(),
+            Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
+        );
+        assert_eq!(program_name(b"nothing here"), None);
     }
 
     #[test]

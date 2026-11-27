@@ -24,6 +24,7 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+mod copystep; // (coder W) VICTORY_REFRESH_ACCOUNT=1 (per-copy refresh account)
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -35,14 +36,27 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod chunks; // (fox port A) F21 arena chunk meter (VICTORY_CHUNK_METER)
+#[cfg(windows)] pub mod framelog; // (fox port A) frame log, VICTORY_FRAME_LOG
+pub mod hangwatch; // (fox port A) VICTORY_HANG_WATCH_S
+pub mod lockmeter; // (coder H) F23 engine buffer lock meter (VICTORY_LOCK_METER)
+pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (VICTORY_KNOWN_WRITES=verify|1)
+pub mod hlehooks; // (fox port A) runtime notes with no fox GPU function yet (title_memory_unmapped)
+#[cfg(windows)] pub mod shell; // (fox port A) caption text and the game's logo icons
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the PC's memory
+#[cfg(windows)]
+mod heap_marks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+#[cfg(windows)]
+mod port;
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -74,6 +88,11 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+// (Fox T) VICTORY_REFRESH_STALE=verify: the stale-page refresh's verify harness (W's hook calls it)
+mod stalecheck;
+// (Fox T) VICTORY_NAN_METER=1: NaNs and infinities counted per program where they are stored
+#[cfg(feature = "diagnostics")]
+mod nanmeter;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -92,7 +111,14 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+pub mod loadmeter; // (coder G) VICTORY_LOAD_READ_METER
+#[cfg(windows)]
+pub mod pagekinds; // (coder G) VICTORY_PAGE_KINDS (F24/F25)
+#[cfg(windows)]
 mod texback;
+// (Fox port C2) F11 texture detail meter (VICTORY_TEXTURE_DETAIL, off by default).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod texdetail;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -112,8 +138,17 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
+pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    Remapping, title_memory_remapping, title_memory_remapping_in, remap_notes_take, title_memory_splitting, title_memory_unmapping, title_memory_written,
 };
+// (V2, `VICTORY_SOFT_VIEWS`) Views of the page-mapping copies kept in the runtime's books alone.
+#[cfg(windows)]
+pub use watch::{
+    SOFT_BY_OUR_FAULT, SOFT_BY_OUR_WRITE, SOFT_BY_TITLE_CALL, SOFT_BY_TITLE_FAULT, SoftViews, soft_make_real, soft_view_counts,
+    soft_view_gone, soft_view_noted, soft_view_real, soft_view_would, use_soft_views,
+};
+#[cfg(windows)]
+pub use lockmeter::kernel_will_write; // (coder H) watch::writing, noted for the F23 meter first

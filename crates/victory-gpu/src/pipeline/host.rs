@@ -150,22 +150,23 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
-/// The formats of what a draw draws into, as the host has them: the eight
-/// render targets (0 where there is none), then depth (0 for none).
+/// (fxceless a35c557) The formats of what a draw draws into, as the host has them: the
+/// eight render targets (0 where there is none), then depth (0 for none).
 pub(crate) type TargetFormats = [u32; 9];
 
-/// Whether a draw into views of the formats `bound` cannot go to the host
-/// with a pipeline that declares `declared`: a render target slot for which
-/// the pipeline declares a format AND a view of another format is bound.
+/// (fxceless a35c557) Whether a draw into views of the formats `bound` cannot go to the
+/// host with a pipeline that declares `declared`: a render target slot for which the
+/// pipeline declares a format AND a view of another format is bound (fxceless run 289, a
+/// full-screen zoom and blur: R10G10B10A2_UNORM declared, R11G11B10_FLOAT bound; on the
+/// host an invalid draw). Only that case: an empty slot, a view in a slot the pipeline
+/// declares nothing for, and the depth view do not count.
 pub(crate) fn formats_differ(declared: &TargetFormats, bound: &TargetFormats) -> bool {
-    declared[..8]
-        .iter()
-        .zip(&bound[..8])
-        .any(|(&d, &b)| d != 0 && b != 0 && b != d)
+    declared[..8].iter().zip(&bound[..8]).any(|(&d, &b)| d != 0 && b != 0 && b != d)
 }
 
-/// The formats a pipeline for a draw into `bound` declares ([`formats_differ`]):
-/// declared render target slots take the bound format, count and depth stay.
+/// The formats a pipeline for a draw into `bound` declares ([`formats_differ`]): the
+/// title's own, but for the render target slots it declares a format for and a view of
+/// another format is bound to, which take the view's. Count and depth stay the title's.
 pub(crate) fn formats_for(declared: &TargetFormats, bound: &TargetFormats) -> TargetFormats {
     let mut formats = *declared;
     for i in 0..8 {
@@ -185,8 +186,8 @@ impl GraphicsState {
         g
     }
 
-    /// The formats the state declares ([`TargetFormats`]): nothing past its
-    /// count of render targets.
+    /// (fxceless a35c557) The formats the state declares ([`TargetFormats`]): nothing past
+    /// its count of render targets.
     pub(crate) fn formats(&self) -> TargetFormats {
         let mut formats = [0; 9];
         let n = (self.targets.NumRenderTargets as usize).min(8);
@@ -197,10 +198,11 @@ impl GraphicsState {
         formats
     }
 
-    /// The same state for a draw into views of the formats `bound`
-    /// ([`formats_for`]): render target formats take `bound`, everything else
-    /// stays the title's. `host_blend` re-evaluates integer-target blending
-    /// from the original `self.blend` when the variant PSO is created.
+    /// (fxceless a35c557) The same state for a draw into views of the formats `bound`
+    /// (what [`formats_for`] gives): those render target formats, everything else the
+    /// title's. Blending for integer targets is decided again when the pipeline is made
+    /// ([`GraphicsState::host_blend`]). Its [`GraphicsState::describe`] differs (the
+    /// formats are part of it), so its host pipeline has a name of its own in the library.
     pub(crate) fn with_formats(&self, bound: &TargetFormats) -> GraphicsState {
         let names = self.names.clone();
         let inputs: Vec<D3D12_INPUT_ELEMENT_DESC> = self
@@ -323,6 +325,54 @@ impl GraphicsState {
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => {}
             }
+        }
+    }
+
+    /// Blending off for integer render targets (fxceless#501): D3D12 refuses
+    /// pipelines that blend integer targets with `E_INVALIDARG`.
+    pub(crate) fn integer_targets_unblended(&mut self) {
+        let integer = |f: DXGI_FORMAT| {
+            matches!(
+                f,
+                DXGI_FORMAT_R32G32B32A32_UINT
+                    | DXGI_FORMAT_R32G32B32A32_SINT
+                    | DXGI_FORMAT_R32G32B32_UINT
+                    | DXGI_FORMAT_R32G32B32_SINT
+                    | DXGI_FORMAT_R16G16B16A16_UINT
+                    | DXGI_FORMAT_R16G16B16A16_SINT
+                    | DXGI_FORMAT_R32G32_UINT
+                    | DXGI_FORMAT_R32G32_SINT
+                    | DXGI_FORMAT_R10G10B10A2_UINT
+                    | DXGI_FORMAT_R8G8B8A8_UINT
+                    | DXGI_FORMAT_R8G8B8A8_SINT
+                    | DXGI_FORMAT_R16G16_UINT
+                    | DXGI_FORMAT_R16G16_SINT
+                    | DXGI_FORMAT_R32_UINT
+                    | DXGI_FORMAT_R32_SINT
+                    | DXGI_FORMAT_R8G8_UINT
+                    | DXGI_FORMAT_R8G8_SINT
+                    | DXGI_FORMAT_R16_UINT
+                    | DXGI_FORMAT_R16_SINT
+                    | DXGI_FORMAT_R8_UINT
+                    | DXGI_FORMAT_R8_SINT
+            )
+        };
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let blended = |s: &Self, i: usize| {
+            let t = if s.blend.IndependentBlendEnable.as_bool() { i } else { 0 };
+            s.blend.RenderTarget[t].BlendEnable.as_bool()
+        };
+        let fix: Vec<usize> = (0..count).filter(|&i| integer(self.targets.RTFormats[i]) && blended(self, i)).collect();
+        if fix.is_empty() {
+            return;
+        }
+        if !self.blend.IndependentBlendEnable.as_bool() {
+            let first = self.blend.RenderTarget[0];
+            self.blend.RenderTarget = [first; 8];
+            self.blend.IndependentBlendEnable = true.into();
+        }
+        for i in fix {
+            self.blend.RenderTarget[i].BlendEnable = false.into();
         }
     }
 
@@ -596,6 +646,8 @@ impl HostPipeline {
                     // address and its fault notes.
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
+                            || slot == victory_shader::emit::SLOT_WALK
+                            || slot == victory_shader::emit::SLOT_NAN
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
@@ -675,6 +727,9 @@ impl HostPipeline {
                 return None;
             }
         };
+        // (Fox T, `VICTORY_SAMPLERS_MADE`) Whether it has static samplers
+        // (`library::with_static_samplers`).
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -742,6 +797,30 @@ impl HostPipeline {
         };
         let state = g.describe();
         if mesh.is_some() {
+            // Link mesh + optional pixel stage to strip vertex outputs the pixel shader
+            // never reads (or all arbitrary outputs on depth/shadow-only pipelines with no PS).
+            let ms_shader = stages[0].0;
+            let ps_shader = stages.get(1).map(|(s, _)| *s);
+            let linked = crate::shader_cache::linked_mesh(
+                &ms_shader.container,
+                &ms_shader.translated()?.host,
+                ps_shader.and_then(|p| p.translated().map(|t| (&p.container[..], &t.host))),
+            );
+            let (ms_bc, ps_bc) = match &linked {
+                Some((lms, lps)) => (
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: lms.dxil.as_ptr().cast(),
+                        BytecodeLength: lms.dxil.len(),
+                    },
+                    lps.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |p| {
+                        D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: p.dxil.as_ptr().cast(),
+                            BytecodeLength: p.dxil.len(),
+                        }
+                    }),
+                ),
+                None => (code(0), code(1)),
+            };
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
@@ -749,10 +828,10 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&ms_bc), &code_bytes(&ps_bc)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms_bc, ps_bc, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -1174,6 +1253,30 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// (fxceless a35c557) A draw needs another host pipeline only for a bound view whose
+    /// format its pipeline does not name for that slot.
+    #[test]
+    fn bound_formats_are_compared_slot_by_slot() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R10G10B10A2_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[2] = DXGI_FORMAT_R8_UINT;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        let declared = g.formats();
+        assert_eq!(declared, [24, 28, 0, 0, 0, 0, 0, 0, 40]);
+        assert!(!formats_differ(&declared, &declared));
+        assert!(!formats_differ(&declared, &[24, 0, 0, 0, 0, 0, 0, 0, 40]));
+        assert!(!formats_differ(&declared, &[0; 9]));
+        assert!(formats_differ(&declared, &[26, 28, 0, 0, 0, 0, 0, 0, 40]));
+        assert!(!formats_differ(&declared, &[24, 28, 28, 0, 0, 0, 0, 0, 40]));
+        assert!(!formats_differ(&declared, &[24, 28, 0, 0, 0, 0, 0, 0, 45]));
+        assert_eq!(formats_for(&declared, &[26, 28, 28, 0, 0, 0, 0, 0, 45]), [26, 28, 0, 0, 0, 0, 0, 0, 40]);
+        let v = g.with_formats(&formats_for(&declared, &[26, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(v.formats(), [26, 28, 0, 0, 0, 0, 0, 0, 40]);
+        assert_ne!(v.describe(), g.describe());
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
