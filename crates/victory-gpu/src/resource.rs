@@ -336,6 +336,50 @@ pub(crate) fn is_r9g9b9e5_stand_in(this: This) -> bool {
     pc_format(resource(this).desc.format) == 67 && stands_in(this)
 }
 
+/// Returns the HDR NaN/Inf sanitization mode for render/UAV target `this`, or
+/// `None` if it is not a float HDR target needing sanitization.
+#[cfg(windows)]
+pub(crate) fn hdr_sanitize_mode(this: This) -> Option<crate::ambient::SanitizeMode> {
+    if this.is_null() {
+        return None;
+    }
+    if is_r9g9b9e5_stand_in(this) {
+        return crate::ambient::sanitize_r9g9b9e5_on().then_some(crate::ambient::SanitizeMode::UnsignedR9G9B9E5);
+    }
+    if !crate::ambient::sanitize_hdr_on() {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    // Only single-sample 2D UAV-capable float HDR targets (main scene color,
+    // half-res bloom, or tiny auto-exposure metering targets).
+    if desc.dimension != 3 || desc.sample_count > 1 {
+        return None;
+    }
+    let w = desc.width;
+    let h = desc.height;
+    let relevant_size = w >= 320 || (w <= 16 && h <= 16);
+    if !relevant_size {
+        return None;
+    }
+    let host = host_copy(this)?;
+    // SAFETY: live D3D12 resource.
+    let d = unsafe { host.texture.GetDesc() };
+    if d.Flags.0 & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+        || d.SampleDesc.Count > 1
+    {
+        return None;
+    }
+    match d.Format {
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT => {
+            Some(crate::ambient::SanitizeMode::UnsignedF11)
+        }
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            Some(crate::ambient::SanitizeMode::SignedF16)
+        }
+        _ => None,
+    }
+}
+
 /// Depth textures the title also asks unordered access for (the console
 /// allows both; the host copy loses the unordered access): how many were
 /// made, and how often such a texture was bound as the depth target,

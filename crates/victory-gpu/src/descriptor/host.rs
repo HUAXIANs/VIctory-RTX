@@ -1423,6 +1423,34 @@ impl TextureQueue {
         self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
     }
 
+    /// Of the slots `indices`, the ones that wait for their upload, due or
+    /// not and held or not, each with its write number as
+    /// [`TextureQueue::due`] hands it out: for a pass that has to bring
+    /// those very slots up to date now (`crate::draw::State::bake_sources`).
+    /// Not the ones uploaded whole that wait for another look.
+    fn queued(&self, indices: &[u32]) -> Vec<(u32, u64)> {
+        indices
+            .iter()
+            .filter_map(|&index| self.slots.get(&index).filter(|w| w.checked.2 == 0).map(|w| (index, w.write)))
+            .collect()
+    }
+
+    /// Puts the slots `indices` into the queue as written in `frame` and
+    /// due at once, unless they wait in it for their upload already: for
+    /// texture views a shader is about to pick by index whose host slot
+    /// shows nothing and which nothing would bring up to date (a view the
+    /// spans took for stale when the title wrote a newer one of memory it
+    /// clashes with, [`Spans::note`], and which the title reads all the
+    /// same). One uploaded whole that waits for another look is put back
+    /// too: that look would find its memory unchanged and leave it.
+    fn requeue(&mut self, indices: &[u32], frame: u64) {
+        for &index in indices {
+            if self.slots.get(&index).is_none_or(|w| w.checked.2 != 0) {
+                self.written(index, frame, frame, false);
+            }
+        }
+    }
+
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
     /// written in `frame`: the slot is looked at from frame `due` as one
     /// written now, whatever was known of it (a pass at work on it does
@@ -2398,6 +2426,16 @@ impl HostHeap {
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
     }
 
+    /// See [`TextureQueue::requeue`].
+    pub(crate) fn texture_slots_requeue(&self, indices: &[u32], frame: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).requeue(indices, frame);
+    }
+
+    /// See [`TextureQueue::queued`].
+    pub(crate) fn texture_slots_queued(&self, indices: &[u32]) -> Vec<(u32, u64)> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).queued(indices)
+    }
+
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
@@ -3370,26 +3408,30 @@ impl HostHeap {
         }
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.count) else {
+    /// Gives back a batch of `(first, n)` dynamic slot ranges in a single lock
+    /// acquisition per internal table, avoiding per-table mutex contention when
+    /// releasing a completed command list's tables on the relay thread.
+    pub(crate) fn release_batch(&self, ranges: &[(u32, u32)]) {
+        if ranges.is_empty() {
             return;
-        };
+        }
+        let mut freed = Vec::new();
         if self.twin_table != 0 {
-            let end = (at + n).min(self.dynamic);
             let null_srv = self.twin_table - 1;
-            let mut freed = Vec::new();
-            for offset in at..end {
-                let slot = self.count + offset;
-                self.set_twin_entry(slot, null_srv);
-                self.set_addr_entry(slot, 0);
-                if let Some(cell) = self.slot_twin.get(slot as usize) {
-                    let old = cell.swap(0, std::sync::atomic::Ordering::AcqRel);
-                    if old != 0 {
-                        freed.push(old);
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = (at + n).min(self.dynamic);
+                for offset in at..end {
+                    let slot = self.count + offset;
+                    self.set_twin_entry(slot, null_srv);
+                    self.set_addr_entry(slot, 0);
+                    if let Some(cell) = self.slot_twin.get(slot as usize) {
+                        let old = cell.swap(0, std::sync::atomic::Ordering::AcqRel);
+                        if old != 0 {
+                            freed.push(old);
+                        }
                     }
                 }
             }
@@ -3400,19 +3442,40 @@ impl HostHeap {
                 }
             }
         } else {
-            let end = (at + n).min(self.dynamic);
-            for offset in at..end {
-                self.set_addr_entry(self.count + offset, 0);
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = (at + n).min(self.dynamic);
+                for offset in at..end {
+                    self.set_addr_entry(self.count + offset, 0);
+                }
             }
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let mut given = 0u32;
+        for &(first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                given += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
+            }
+        }
+        if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
+    }
+
+    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
+    /// returned).
+    ///
+    /// [`dynamic`]: HostHeap::dynamic
+    pub(crate) fn release(&self, first: u32, n: u32) {
+        self.release_batch(&[(first, n)]);
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -3802,18 +3865,21 @@ impl HostHeap {
         self.keep(index, Some(texture.clone()));
     }
 
-    /// Writes a typed `R16G16B16A16_FLOAT` UAV for an `R9G9B9E5` stand-in texture
-    /// into dynamic slot `index` of this already-bound heap (avoiding a
-    /// `SetDescriptorHeaps` flush). Returns `false` if the texture dimension is
-    /// unsupported.
-    pub(crate) fn r9g9b9e5_uav_at(&self, index: u32, texture: &ID3D12Resource) -> bool {
+    /// Writes a typed HDR (`R16G16B16A16_FLOAT` or `R11G11B10_FLOAT`) UAV into
+    /// dynamic slot `index` of this already-bound heap (avoiding a
+    /// `SetDescriptorHeaps` flush). Returns `false` if the texture format or
+    /// dimension is unsupported.
+    pub(crate) fn hdr_uav_at(&self, index: u32, texture: &ID3D12Resource) -> bool {
         let Some(host) = host() else { return false };
         // SAFETY: a live texture and valid slot in our heap.
         unsafe {
             let d = texture.GetDesc();
+            if d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && d.Format != DXGI_FORMAT_R11G11B10_FLOAT {
+                return false;
+            }
             let uav = match d.Dimension {
                 D3D12_RESOURCE_DIMENSION_TEXTURE2D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    Format: d.Format,
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
@@ -3824,17 +3890,19 @@ impl HostHeap {
                         },
                     },
                 },
-                D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Texture3D: D3D12_TEX3D_UAV {
-                            MipSlice: 0,
-                            FirstWSlice: 0,
-                            WSize: u32::from(d.DepthOrArraySize).max(1),
+                D3D12_RESOURCE_DIMENSION_TEXTURE3D if d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: d.Format,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_UAV {
+                                MipSlice: 0,
+                                FirstWSlice: 0,
+                                WSize: u32::from(d.DepthOrArraySize).max(1),
+                            },
                         },
-                    },
-                },
+                    }
+                }
                 _ => return false,
             };
             host.device
@@ -5157,6 +5225,11 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // A 0-byte CBV is invalid as a non-null descriptor in D3D12 (where
+            // `SizeInBytes` must be a non-zero multiple of 256); leave it null.
+            if size == 0 {
+                return None;
+            }
             let mut shadow = crate::shadow::find(address, u64::from(size))?;
             let bytes = constant_bytes(size);
             let mut gpu = shadow.gpu(address);
@@ -7092,5 +7165,34 @@ mod bake_flip_tests {
         assert_eq!(bit_exact_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(bit_exact_format(DXGI_FORMAT_R32_TYPELESS), DXGI_FORMAT_R32_TYPELESS);
         assert_eq!(bit_exact_format(DXGI_FORMAT_R32_FLOAT), DXGI_FORMAT_R32_FLOAT);
+    }
+
+    /// The slots a draw names are handed out whatever their turn: not due
+    /// yet, or held back for lack of room. One uploaded whole that waits
+    /// for another look is not waiting for its upload; put back, it is
+    /// due at once as a slot written now, and so is one the queue did not
+    /// hold. A slot that waits for its upload already keeps its place.
+    #[test]
+    fn slots_a_draw_names_are_handed_out_whatever_their_turn() {
+        let mut q = TextureQueue::default();
+        q.written(5, 1, 0, false);
+        q.written(6, 1, 50, false);
+        q.written(7, 1, 0, false);
+        let due = q.due(1, 100);
+        let write = |index: u32| due.iter().find(|d| d.0 == index).map(|d| d.1).unwrap();
+        assert!(!due.iter().any(|d| d.0 == 6), "slot 6 is not due before frame 50");
+        q.hold(7, write(7), 101);
+        let named = |q: &TextureQueue| -> Vec<u32> { q.queued(&[5, 6, 7, 8]).into_iter().map(|d| d.0).collect() };
+        assert_eq!(named(&q), [5, 6, 7]);
+        assert_eq!(q.queued(&[7]), [(7, write(7))], "with the write the pass hands back");
+        q.recheck(5, write(5), 9, (0x1000, 0x100), 1234, 0, 1);
+        assert_eq!(named(&q), [6, 7]);
+        let six = q.queued(&[6]);
+        q.requeue(&[5, 6, 8], 3);
+        assert_eq!(named(&q), [5, 6, 7, 8]);
+        assert_eq!(q.checked(5), None);
+        assert_eq!(q.queued(&[6]), six, "slot 6 waited already: as it was");
+        let now: Vec<u32> = q.due(3, 100).into_iter().map(|d| d.0).collect();
+        assert!(now.contains(&5) && now.contains(&8) && !now.contains(&6) && !now.contains(&7));
     }
 }

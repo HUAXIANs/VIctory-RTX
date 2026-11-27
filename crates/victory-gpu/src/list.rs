@@ -656,8 +656,11 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        with_state(this, |list, state| state.flush_r9g9b9e5(list, None));
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
     }
     S_OK
 }
@@ -911,6 +914,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
+            with_state(this, |l, state| state.flush_r9g9b9e5(l, Some(src as usize)));
             if unlike(dst, src) {
                 return;
             }
@@ -1005,6 +1009,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        with_state(this, |l, state| state.flush_r9g9b9e5(l, Some(src.resource as usize)));
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the

@@ -192,7 +192,7 @@ fn sync_aside() -> bool {
 fn sync_early() -> Option<std::time::Duration> {
     static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
-        let ms = std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u64);
+        let ms = std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2u64);
         (ms > 0).then(|| std::time::Duration::from_millis(ms))
     })
 }
@@ -630,6 +630,32 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
+    }
+}
+
+/// Gives back a batch of `(heap, first, n)` dynamic slot ranges under a single
+/// `SHADER_HEAPS` read lock and one heap lock per heap.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut scratch: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let heap = items[i].0;
+        scratch.clear();
+        while i < items.len() && items[i].0 == heap {
+            scratch.push((items[i].1, items[i].2));
+            i += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(&scratch);
+        }
     }
 }
 

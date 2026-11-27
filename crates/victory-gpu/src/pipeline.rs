@@ -119,12 +119,15 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            #[cfg(windows)]
+            let ambient = (stage == "compute").then(|| crate::ambient::role_for(bytes, &hash)).flatten();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient,
                 #[cfg(windows)]
                 draws_sky: stage == "pixel" && crate::ambient::is_sky(bytes),
                 #[cfg(windows)]
@@ -522,8 +525,26 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// Distant-tree wind-imposter vertex shaders that sample wind-displacement
+/// volumes no pass fills yet, throwing huge black quads across the world and
+/// shadow maps (proven in `diag_final1` `frame-1130`: `5d627391703fcb4c` ran
+/// 290 times sampling unwritten `64x64 f10` wind volumes). Skipped by default
+/// when `VICTORY_SKIP_PIPELINES` is unset; set `VICTORY_SKIP_PIPELINES=none`
+/// (or `0`) to run them, or `+hash1,hash2` to extend the default list.
+#[cfg(windows)]
+const DEFAULT_SKIP_SHADERS: [&str; 8] = [
+    "4e35b816f2f91d68",
+    "b3ba0ef9ee352720",
+    "5d627391703fcb4c",
+    "ec6e4c363cf9ef2b",
+    "c89489afd89ee7f0",
+    "45f081396c2c59ba",
+    "63083c777948927a",
+    "0bd4d80ad23b106b",
+];
+
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -543,12 +564,40 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+fn resolve_skip_hashes(env: Option<&str>) -> Vec<String> {
+    let defaults = || -> Vec<String> { DEFAULT_SKIP_SHADERS.iter().map(|&h| h.to_owned()).collect() };
+    match env.map(str::trim) {
+        None => defaults(),
+        Some("") | Some("0") => Vec::new(),
+        Some(v) if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") => Vec::new(),
+        Some(v) if let Some(extra) = v.strip_prefix('+') => {
+            let mut out = defaults();
+            for h in parse_skip_hashes(extra) {
+                if !out.contains(&h) {
+                    out.push(h);
+                }
+            }
+            out
+        }
+        Some(v) => parse_skip_hashes(v),
+    }
+}
+
+#[cfg(windows)]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let env = std::env::var("VICTORY_SKIP_PIPELINES").ok();
+        let list = resolve_skip_hashes(env.as_deref());
+        if !list.is_empty() {
+            tracing::info!(
+                count = list.len(),
+                default = env.is_none(),
+                "skipping broken shader pipelines (VICTORY_SKIP_PIPELINES=none to disable)"
+            );
+        }
+        list
     });
     if hashes.is_empty() {
         return None;
@@ -559,7 +608,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
@@ -960,5 +1009,21 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_skip_hashes_defaults_and_overrides() {
+        let def = resolve_skip_hashes(None);
+        assert_eq!(def.len(), DEFAULT_SKIP_SHADERS.len());
+        assert!(def.iter().any(|h| h == "5d627391703fcb4c"));
+        assert!(resolve_skip_hashes(Some("none")).is_empty());
+        assert!(resolve_skip_hashes(Some("0")).is_empty());
+        assert!(resolve_skip_hashes(Some("")).is_empty());
+        let custom = resolve_skip_hashes(Some("0123456789ABCDEF"));
+        assert_eq!(custom, vec!["0123456789abcdef".to_owned()]);
+        let plus = resolve_skip_hashes(Some("+0123456789abcdef,5d627391703fcb4c"));
+        assert_eq!(plus.len(), DEFAULT_SKIP_SHADERS.len() + 1);
+        assert!(plus.iter().any(|h| h == "0123456789abcdef"));
     }
 }

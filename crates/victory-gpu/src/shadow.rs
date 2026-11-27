@@ -2846,16 +2846,25 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let is_idle = |s: &Arc<Shadow>| {
+            Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        };
+        let keys: Vec<(u64, u64)> = map.iter().filter(|(_, s)| is_idle(s)).map(|(key, _)| *key).collect();
+        if !keys.is_empty() {
+            // Count before removing while holding the write lock, then recheck
+            // strong counts so any thread that grabbed a cached Weak handle
+            // before the count moved keeps its copy alive in `LOOSE`.
+            BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut gone = Vec::new();
+        for key in keys {
+            if map.get(&key).is_some_and(&is_idle) {
+                gone.extend(map.remove(&key));
+            }
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -4796,18 +4805,18 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
-/// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+/// Answers a thread remembers (4096 direct-mapped entries = 160 KiB per
+/// recording thread, covering both `BUFFERS` and `LOOSE` windows).
+const FOUND_MOST: usize = 4096;
 
-/// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+/// An ask `(address, bytes, any)`, the count of table changes it was answered
+/// at, and the answer.
+type Found = (u64, u64, bool, u64, std::sync::Weak<Shadow>);
 
 thread_local! {
-    /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
-    /// ask: the same buffers are asked about draw after draw, from five
-    /// threads, each time through the map's lock and a dozen of its nodes
-    /// (7 % of the recording threads' time, profile waits-1).
+    /// The last answers of [`lookup`] out of [`BUFFERS`] and [`LOOSE`], by a
+    /// hash of the ask: the same buffers and windows are asked about draw after
+    /// draw from five threads.
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -4816,33 +4825,52 @@ fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
-fn found_at(address: u64, len: u64) -> usize {
-    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+fn found_at(address: u64, len: u64, any: bool) -> usize {
+    let h = (address ^ len.rotate_left(32) ^ u64::from(any)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 52) as usize % FOUND_MOST
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
-fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let (a, n, f_any, at, shadow) = f.get(found_at(address, len, any))?;
+        ((*a, *n, *f_any, *at) == (address, len, any, changed)).then(|| shadow.upgrade()).flatten()
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
+        return None;
+    }
+    if shadow.window {
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.asked[0].load(Ordering::Relaxed) > address {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        let end = address.saturating_add(len.max(1));
+        if shadow.asked[1].load(Ordering::Relaxed) < end {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
+        if len <= 1 {
+            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+fn remember(address: u64, len: u64, any: bool, changed: u64, shadow: &Arc<Shadow>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST, || (0, 0, false, 0, std::sync::Weak::new()));
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        f[found_at(address, len, any)] = (address, len, any, changed, Arc::downgrade(shadow));
     });
 }
 
@@ -4852,13 +4880,20 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    let old = buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    let old = {
+        let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+        let old = map.insert(
+            (start, resource),
+            Entry {
+                end: start + len,
+                shadow: None,
+            },
+        );
+        // Bump AFTER inserting while still holding the write lock so readers of
+        // the old table cannot cache an outdated answer under the new count.
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+        old
+    };
     if let Some(old) = old.and_then(|e| e.shadow) {
         crate::host::retire(old);
     }
@@ -4895,6 +4930,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        if !keys.is_empty() {
+            BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -4963,7 +5001,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    if quick && let Some(shadow) = found(address, len, any) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -4974,14 +5012,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, any, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, len, end, len <= 1, any, quick);
             }
         }
     }
@@ -4994,7 +5032,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, len, end, len <= 1, any, quick);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5267,7 +5305,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, ask_len: u64, end: u64, unsized_ask: bool, any: bool, quick: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -5292,6 +5330,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
             note(shadow);
+            if quick {
+                remember(address, ask_len, any, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+            }
             return Some(shadow.clone());
         }
     }
@@ -5310,6 +5351,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     };
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
+        if quick {
+            remember(address, ask_len, any, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+        }
         return Some(shadow.clone());
     }
     // In place, if asked for and the window's memory can be opened: the
@@ -5318,6 +5362,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        let changed = BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
+        if quick {
+            remember(address, ask_len, any, changed, &shadow);
+        }
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -5331,6 +5379,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        let changed = BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
+        if quick {
+            remember(address, ask_len, any, changed, &shadow);
+        }
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -5368,16 +5420,77 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    let changed = BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
+    if quick {
+        remember(address, ask_len, any, changed, &shadow);
+    }
     Some(shadow)
 }
 
+/// A retired `exact()` host buffer waiting to be reused once the GPU has
+/// finished every flight submitted before retirement.
+struct ExactRecycled {
+    size: u64,
+    retired_at: u64,
+    buffer: ID3D12Resource,
+    data: usize,
+}
+// SAFETY: D3D12 resources are free-threaded; the mapped system-memory pointer
+// remains valid for the lifetime of `buffer` and is exclusively owned here.
+unsafe impl Send for ExactRecycled {}
+
+/// Pool of retired `exact()` host buffers (already resident and mapped),
+/// bounded to 64 MiB so ring-buffer views never trigger thousands of redundant
+/// `CreateCommittedResource` + `MakeResident` + `mapped()` stalls per second.
+static EXACT_RECYCLE: Mutex<(u64, Vec<ExactRecycled>)> = Mutex::new((0, Vec::new()));
+
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and the askings so far.
+/// bytes), each with the asking that last took it and its backing bucket size;
+/// and the askings so far.
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64, u64)>)> = Mutex::new((0, BTreeMap::new()));
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Rounds an `exact()` buffer size into a reusable power-of-two bucket up to
+/// 1 MiB (larger allocations keep 256-byte rounding and are not pooled).
+fn exact_bucket(len: u64) -> u64 {
+    const MAX_POOLED: u64 = 1 << 20;
+    let aligned = len.next_multiple_of(256);
+    if aligned <= MAX_POOLED {
+        aligned.next_power_of_two().max(256)
+    } else {
+        aligned
+    }
+}
+
+fn take_exact_recycled(bucket: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    const MAX_POOLED: u64 = 1 << 20;
+    if bucket > MAX_POOLED {
+        return None;
+    }
+    let finished = crate::host::submissions().1;
+    let mut pool = EXACT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = pool.1.iter().rposition(|e| e.size == bucket && e.retired_at <= finished)?;
+    let entry = pool.1.swap_remove(pos);
+    pool.0 = pool.0.saturating_sub(entry.size);
+    Some((entry.buffer, entry.data as *mut u8))
+}
+
+fn put_exact_recycled(size: u64, retired_at: u64, buffer: ID3D12Resource, data: *mut u8) {
+    const MAX_POOLED: u64 = 1 << 20;
+    const POOL_CAP: u64 = 64 << 20;
+    if size > MAX_POOLED {
+        return;
+    }
+    let mut pool = EXACT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.0 + size > POOL_CAP {
+        return;
+    }
+    pool.0 += size;
+    pool.1.push(ExactRecycled { size, retired_at, buffer, data: data as usize });
+}
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5394,7 +5507,8 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go once there are many (ring positions
-/// change every frame).
+/// change every frame), recycling their already-resident/mapped host buffers
+/// once all GPU flights up to retirement have completed.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
@@ -5406,30 +5520,66 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
-    }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let bucket = exact_bucket(len);
+    let now = {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used, _)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        if map.len() >= MANY {
+            let started = crate::host::submissions().0;
+            // Held by the map alone (no list), its buffer by the copy alone (no
+            // slot shows it), and not asked for lately: recycle into the pool.
+            let mut retired = Vec::new();
+            map.retain(|_, (shadow, used, size)| {
+                let keep =
+                    Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now;
+                if !keep {
+                    retired.push((*size, shadow.buffer.clone(), shadow.data));
+                }
+                keep
+            });
+            for (size, buffer, data) in retired {
+                put_exact_recycled(size, started, buffer, data);
+            }
+        }
+        now
+    };
+    // Acquire a recycled already-resident/mapped buffer if one is ready, or
+    // allocate a fresh one outside the `EXACT` mutex so other threads never
+    // stall behind `CreateCommittedResource`/`MakeResident`/`mapped()`.
+    let (buffer, data, freshly_made) = match take_exact_recycled(bucket) {
+        Some((b, d)) => (b, d, false),
+        None => {
+            let (b, d) = host()?.shared_buffer(bucket)?;
+            (b, d, true)
+        }
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, map) = &mut *guard;
+    if let Some((existing, used, _)) = map.get_mut(&(address, len)) {
+        *used = now;
+        existing.used.store(crate::host::moment(), Ordering::Relaxed);
+        let out = existing.clone();
+        drop(guard);
+        put_exact_recycled(bucket, 0, buffer, data);
+        return Some(out);
+    }
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    map.insert((address, len), (shadow.clone(), now, bucket));
+    drop(guard);
+    if freshly_made {
+        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    }
     Some(shadow)
 }
 

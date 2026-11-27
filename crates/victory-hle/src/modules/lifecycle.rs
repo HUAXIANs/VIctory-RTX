@@ -15,6 +15,10 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -226,17 +230,29 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// Puts our procedure in front of the title's.
+/// Puts our procedure in front of the title's and registers Win32 Raw Mouse
+/// Input on `hwnd` so camera look receives unaccelerated hardware deltas.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: HID_USAGE_PAGE_GENERIC,
+            usUsage: HID_USAGE_GENERIC_MOUSE,
+            dwFlags: 0,
+            hwndTarget: hwnd,
+        };
+        if RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 {
+            super::gameinput::set_raw_input_ready(true);
+        }
     }
 }
 
@@ -246,9 +262,17 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_KILLFOCUS: u32 = 0x0008;
+    const WM_INPUT: u32 = 0x00FF;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+    const RI_MOUSE_WHEEL: u16 = 0x0400;
+
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        super::gameinput::on_focus_lost();
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -260,6 +284,52 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    // Release mouse capture and clear pending raw deltas immediately on focus
+    // loss or deactivation so cursor clip and inputs never get stuck.
+    if message == WM_KILLFOCUS || (message == WM_ACTIVATE && (wparam & 0xFFFF) == 0) {
+        super::gameinput::on_focus_lost();
+    }
+    // Unaccelerated Win32 Raw Mouse Input deltas + wheel detents.
+    if message == WM_INPUT {
+        let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        // SAFETY: `lparam` is an `HRAWINPUT` handle for this `WM_INPUT` message;
+        // buffer is sized to `size_of::<RAWINPUT>()`.
+        let copied = unsafe {
+            GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                raw.as_mut_ptr().cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if copied != u32::MAX && copied as usize >= size_of::<RAWINPUTHEADER>() {
+            // SAFETY: `GetRawInputData` initialized the header and mouse payload.
+            let raw = unsafe { raw.assume_init() };
+            if raw.header.dwType == RIM_TYPEMOUSE {
+                // SAFETY: `dwType == RIM_TYPEMOUSE` selects the `mouse` union field.
+                let mouse = unsafe { raw.data.mouse };
+                if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+                    super::gameinput::push_raw_mouse_delta(mouse.lLastX, mouse.lLastY);
+                }
+                // SAFETY: `Anonymous` selects the button flags/data struct.
+                let buttons = unsafe { mouse.Anonymous.Anonymous };
+                if buttons.usButtonFlags & RI_MOUSE_WHEEL != 0 {
+                    let wheel = buttons.usButtonData as i16;
+                    if wheel != 0 {
+                        super::gameinput::push_mouse_wheel(wheel);
+                    }
+                }
+            }
+        }
+    }
+    if message == WM_MOUSEWHEEL && !super::gameinput::raw_input_ready() {
+        let wheel = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+        if wheel != 0 {
+            super::gameinput::push_mouse_wheel(wheel);
+        }
     }
     // Hide the host cursor inside the game client area while mouse-look is
     // captured (must run on the window's UI thread for Win32 cursor ownership).
