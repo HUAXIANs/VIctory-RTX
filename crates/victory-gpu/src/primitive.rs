@@ -18,9 +18,29 @@
 //! direct, indexed and indirect draws alike. This expansion is what is
 //! left for a pipeline that could not get that stage.
 
+/// Which of a rectangle's three corners (`x`, `y` of each) holds the right
+/// angle: the one opposite the longest side, else (ties, NaN) `1`.
+fn right_angle(xy: [[f32; 2]; 3]) -> usize {
+    let side = |i: usize, j: usize| {
+        let (dx, dy) = (xy[i][0] - xy[j][0], xy[i][1] - xy[j][1]);
+        dx * dx + dy * dy
+    };
+    let (d12, d20, d01) = (side(1, 2), side(2, 0), side(0, 1));
+    if d12 > d20 && d12 > d01 {
+        0
+    } else if d01 > d12 && d01 > d20 {
+        2
+    } else {
+        1
+    }
+}
+
 /// Expands `rects` rectangles of `stride`-byte vertices from `src` into six
-/// vertices each in `dst`: `(v0, v1, v2)` and `(v0, v2, v3)`, so both
-/// triangles turn the same way. `elements` are (byte offset, format).
+/// vertices each in `dst`: `(v0, v1, v2)` and `(va, vb, v3)`, so both
+/// triangles turn the same way, with the right angle `vc` picked from the
+/// first float element of two or more components (taken as the position;
+/// none: at `v1`), `va` before it, `vb` after it and `v3 = va + vb - vc`.
+/// `elements` are (byte offset, format).
 pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: &[(u32, u32)]) {
     if stride == 0 {
         return;
@@ -33,11 +53,23 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         .zip(dst.chunks_exact_mut(out_rect))
     {
         let v = |i: usize| &rect[i * stride..(i + 1) * stride];
-        for (slot, i) in [0, 1, 2, 0, 2].into_iter().enumerate() {
+        let right = elements
+            .iter()
+            .find_map(|&(offset, format)| {
+                let at = offset as usize;
+                let (n, kind) = components(format)?;
+                let float = matches!(kind, Kind::F32 | Kind::F16);
+                (float && n >= 2 && stride.saturating_sub(at) / kind.bytes() >= 2).then(|| {
+                    right_angle([0, 1, 2].map(|i| [0, 1].map(|k| kind.read(&v(i)[at..], k))))
+                })
+            })
+            .unwrap_or(1);
+        let (a, b) = ((right + 2) % 3, (right + 1) % 3);
+        for (slot, i) in [0, 1, 2, a, b].into_iter().enumerate() {
             out[slot * stride..(slot + 1) * stride].copy_from_slice(v(i));
         }
         let fourth = &mut out[5 * stride..];
-        fourth.copy_from_slice(v(0));
+        fourth.copy_from_slice(v(a));
         for &(offset, format) in elements {
             let at = offset as usize;
             let Some((n, kind)) = components(format) else {
@@ -48,7 +80,7 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
             let inside = stride.saturating_sub(at) / kind.bytes();
             for c in 0..n.min(inside) {
                 let get = |i: usize| kind.read(&v(i)[at..], c);
-                let value = get(0) + get(2) - get(1);
+                let value = get(a) + get(b) - get(right);
                 kind.write(&mut fourth[at..], c, value);
             }
         }
@@ -362,5 +394,27 @@ mod tests {
             &dst[11 * 16..12 * 16],
             &v([14.0, 20.0, 1.0], [0.75, 0.5])[..]
         );
+    }
+
+    #[test]
+    fn expand_rects_finds_right_angle_at_any_vertex() {
+        let v = |p: [f32; 2], uv: [f32; 2]| {
+            let mut b = Vec::with_capacity(16);
+            for x in [p[0], p[1], uv[0], uv[1]] {
+                b.extend(x.to_le_bytes());
+            }
+            b
+        };
+        // Right angle at v0 = (0, 0), legs to v1 = (2, 0) and v2 = (0, 3) -> v3 = (2, 3)
+        let src0 = [v([0.0, 0.0], [0.0, 0.0]), v([2.0, 0.0], [1.0, 0.0]), v([0.0, 3.0], [0.0, 1.0])].concat();
+        let mut dst0 = vec![0u8; 6 * 16];
+        expand_rects(&src0, &mut dst0, 16, &[(0, 16), (8, 16)]);
+        assert_eq!(&dst0[5 * 16..6 * 16], &v([2.0, 3.0], [1.0, 1.0])[..]);
+
+        // Right angle at v2 = (2, 3), legs to v0 = (0, 3) and v1 = (2, 0) -> v3 = (0, 0)
+        let src2 = [v([0.0, 3.0], [0.0, 1.0]), v([2.0, 0.0], [1.0, 0.0]), v([2.0, 3.0], [1.0, 1.0])].concat();
+        let mut dst2 = vec![0u8; 6 * 16];
+        expand_rects(&src2, &mut dst2, 16, &[(0, 16), (8, 16)]);
+        assert_eq!(&dst2[5 * 16..6 * 16], &v([0.0, 0.0], [0.0, 0.0])[..]);
     }
 }

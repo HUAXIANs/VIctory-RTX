@@ -321,6 +321,21 @@ pub(crate) fn stands_in(this: This) -> bool {
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
 }
 
+/// Whether `this` is an `R9G9B9E5_SHAREDEXP` (67) render target or UAV texture
+/// backed by an `R16G16B16A16_FLOAT` (10) stand-in on the host.
+///
+/// Unlike `R9G9B9E5_SHAREDEXP` (unsigned, finite `[0, 65408]`), `RGBA16F`
+/// preserves negative values, `NaN`, and `+Inf`; writers that rely on the
+/// console format's hardware clamping need the stand-in sanitized to
+/// `[0, 65408]` before downstream shaders sample it.
+#[cfg(windows)]
+pub(crate) fn is_r9g9b9e5_stand_in(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    pc_format(resource(this).desc.format) == 67 && stands_in(this)
+}
+
 /// Depth textures the title also asks unordered access for (the console
 /// allows both; the host copy loses the unordered access): how many were
 /// made, and how often such a texture was bound as the depth target,
@@ -534,7 +549,7 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(bytes) else {
+        let Some(buffer) = shared_twin_through(host, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -586,6 +601,29 @@ fn twin_texture(
         through,
         plane,
     }))
+}
+
+/// Shared staging buffers for depth-stencil twin copies, one per power-of-two
+/// size class (#2162): every copy transitions its buffer from COMMON and back
+/// to COMMON on the single host queue, so sharing saves hundreds of MB of VRAM.
+#[cfg(windows)]
+fn shared_twin_through(
+    host: &crate::host::Host,
+    bytes: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    struct Scratch(Vec<(u64, windows::Win32::Graphics::Direct3D12::ID3D12Resource)>);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Scratch {}
+    static SCRATCH: std::sync::Mutex<Scratch> = std::sync::Mutex::new(Scratch(Vec::new()));
+    let class = bytes.max(1 << 16).next_power_of_two();
+    let mut all = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, buffer)) = all.0.iter().find(|(c, _)| *c == class) {
+        return Some(buffer.clone());
+    }
+    let buffer = host.uav_buffer(class)?;
+    crate::host::name(&buffer, || format!("depth twin copies {class:#x}"));
+    all.0.push((class, buffer.clone()));
+    Some(buffer)
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -2477,7 +2515,12 @@ fn host_texture_as(
     d.format = pc_format(d.format);
     const TARGET: u32 = 1;
     if d.flags & (TARGET | UNORDERED) != 0 {
+        let was = d.format;
         d.format = target_format(d.format);
+        // Allow in-place UAV sanitization on promoted R9G9B9E5 -> RGBA16F targets.
+        if was == 67 && d.format == 10 && d.sample_count <= 1 {
+            d.flags |= UNORDERED;
+        }
     }
     const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0

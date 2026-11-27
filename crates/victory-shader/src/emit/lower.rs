@@ -2122,6 +2122,31 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Where a program's constant table starts in its code: where its
+    /// instructions end, unless a load at a fixed offset reads below that (then
+    /// at `lowest`, the lowest offset any load or descriptor names) (#2143).
+    fn code_table_start(
+        p: &crate::ir::Program,
+        addresses: &[&crate::resource::Address],
+        lowest: u32,
+    ) -> u32 {
+        let code_end = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .map(|i| i.machine.offset + 4 * i.machine.words.len())
+            .max()
+            .unwrap_or(0) as u32;
+        let fixed_below = addresses
+            .iter()
+            .any(|a| a.dynamic.is_none() && a.offset < code_end);
+        if fixed_below {
+            lowest
+        } else {
+            lowest.max(code_end & !3)
+        }
+    }
+
     /// The dword of the program's code at byte `byte` (a constant table
     /// the compiler appends to the code), as an internal constant array.
     // shortcut: an index outside the table reads its last dword (the
@@ -2130,22 +2155,26 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let first = self
+                let addresses: Vec<&crate::resource::Address> = self
                     .x
                     .res
                     .scalar
                     .iter()
-                    .map(|s| s.1)
+                    .map(|s| &s.1)
                     .chain(self.x.res.descriptors.iter().flat_map(|d| {
                         d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(*address),
+                            Source::Built { address, .. } => Some(address),
                             _ => None,
                         })
                     }))
                     .filter(|a| a.param == CODE)
+                    .collect();
+                let lowest = addresses
+                    .iter()
                     .map(|a| a.offset & !3)
                     .min()
                     .ok_or("a code table")?;
+                let first = Self::code_table_start(self.x.p, &addresses, lowest);
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -9045,7 +9074,12 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
-        let mut guard = self.guard(b, i)?;
+        // A scalar result (`v_readlane`, `v_readfirstlane`) is written
+        // whatever EXEC holds (#889b871).
+        let mut guard = match v.dst {
+            Some(Operand::Scalar { .. }) => None,
+            _ => self.guard(b, i)?,
+        };
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
@@ -14750,5 +14784,49 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// A program's constant table starts after its instructions, unless a
+    /// load at a fixed offset reads below that (#2143).
+    #[test]
+    fn the_code_table_starts_after_the_instructions() {
+        let mut words = vec![0xBF80_0000, S_ENDPGM];
+        words.extend(0..1000u32);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let at = |offset: u32, dynamic: bool| crate::resource::Address {
+            param: crate::resource::CODE,
+            offset,
+            dynamic: dynamic.then_some(crate::ir::Value(0)),
+        };
+        let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+        assert_eq!(super::Lower::code_table_start(&p, &[&computed], 0), 8);
+        assert_eq!(
+            super::Lower::code_table_start(&p, &[&computed, &fixed_after], 0),
+            8
+        );
+        assert_eq!(
+            super::Lower::code_table_start(&p, &[&computed, &fixed_inside], 0),
+            0
+        );
+        assert_eq!(super::Lower::code_table_start(&p, &[&fixed_after], 12), 12);
+    }
+
+    /// A scalar VALU result (`v_readlane_b32`) takes no EXEC guard (#889b871).
+    #[test]
+    fn a_scalar_result_needs_no_exec() {
+        let words = [
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+            0xBE84_3C6A, // s_and_saveexec_b32 s4, vcc_lo
+            0xBF88_0001, // s_cbranch_execz +1
+            0xBE86_0304, // s_mov_b32 s6, s4
+            0xBEFE_0306, // s_mov_b32 exec_lo, s6
+            0xD760_0002, // v_readlane_b32 s2, v0, 3
+            0x0001_0700,
+            0xBEFE_0304, // s_mov_b32 exec_lo, s4
+            S_ENDPGM,
+        ];
+        lowers(&words, 1 << 7).expect("a lane read under an EXEC with no mask");
     }
 }

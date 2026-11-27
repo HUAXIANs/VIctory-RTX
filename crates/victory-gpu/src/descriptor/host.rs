@@ -3802,6 +3802,50 @@ impl HostHeap {
         self.keep(index, Some(texture.clone()));
     }
 
+    /// Writes a typed `R16G16B16A16_FLOAT` UAV for an `R9G9B9E5` stand-in texture
+    /// into dynamic slot `index` of this already-bound heap (avoiding a
+    /// `SetDescriptorHeaps` flush). Returns `false` if the texture dimension is
+    /// unsupported.
+    pub(crate) fn r9g9b9e5_uav_at(&self, index: u32, texture: &ID3D12Resource) -> bool {
+        let Some(host) = host() else { return false };
+        // SAFETY: a live texture and valid slot in our heap.
+        unsafe {
+            let d = texture.GetDesc();
+            let uav = match d.Dimension {
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                            MipSlice: 0,
+                            FirstArraySlice: 0,
+                            ArraySize: u32::from(d.DepthOrArraySize).max(1),
+                            PlaneSlice: 0,
+                        },
+                    },
+                },
+                D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_UAV {
+                            MipSlice: 0,
+                            FirstWSlice: 0,
+                            WSize: u32::from(d.DepthOrArraySize).max(1),
+                        },
+                    },
+                },
+                _ => return false,
+            };
+            host.device
+                .CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&uav), self.at(index));
+        }
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, Some(texture.clone()));
+        true
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
@@ -4590,6 +4634,24 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+/// A 32-bit integer typed buffer format as the float format of the same width
+/// (PR #684): translated shaders load and store typed buffers as 32-bit floats
+/// (`victory_shader` `emit/lower.rs`), and a view in a 32-bit integer format
+/// converts between float and integer values on the way where the console moves
+/// the bits unchanged. The float format of the same width moves them bit-exact
+/// and matches what the shader declares.
+fn bit_exact_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_R32G32B32A32_UINT | DXGI_FORMAT_R32G32B32A32_SINT => {
+            DXGI_FORMAT_R32G32B32A32_FLOAT
+        }
+        DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R32G32B32_SINT => DXGI_FORMAT_R32G32B32_FLOAT,
+        DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_SINT => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT => DXGI_FORMAT_R32_FLOAT,
+        other => other,
+    }
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4625,6 +4687,7 @@ fn buffer_srv(
             Flags: D3D12_BUFFER_SRV_FLAG_RAW,
         };
     }
+    desc.Format = bit_exact_format(desc.Format);
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
@@ -4780,6 +4843,7 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    desc.Format = bit_exact_format(desc.Format);
     if window.is_some() {
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
@@ -4952,7 +5016,8 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return false;
     }
     // Every family has more than one format, its typeless one first.
-    let typeless = family(own) == own && family(own + 1) == own;
+    let is_typeless = |f: u32| family(f) == f && family(f + 1) == f;
+    let typeless = is_typeless(own);
     if let Some(format) = format.as_deref_mut()
         && unordered
         && let Some(&(_, linear)) = crate::resource::SRGB
@@ -4971,6 +5036,10 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     if view == 0 {
         return !typeless;
+    }
+    if DEPTH_FORMATS.iter().any(|&(typed, _)| typed == view) || is_typeless(view) {
+        once!(unordered, view, own, "view the host does not allow");
+        return false;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -5632,11 +5701,12 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
-/// A shader view of a texture the title placed in memory itself, as a view
-/// of the resource made for that memory (on first use).
+/// A view (shader or unordered access) of a texture the title placed in
+/// memory itself, as a view of the resource made for that memory (on first
+/// use) (#1273).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     if resource[0] == BUFFER {
@@ -5644,8 +5714,13 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
-    crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    let view_desc = desc[..10].try_into().ok();
+    if *unordered {
+        Some(View::Unordered(texture as usize, 0, view_desc))
+    } else {
+        crate::resource::want_level(texture, crate::resource::first_mip(desc));
+        Some(View::Shader(texture as usize, view_desc))
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -7000,5 +7075,22 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    #[test]
+    fn bit_exact_format_maps_32bit_integer_formats_to_float_and_leaves_others() {
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32_UINT), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32_SINT), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32G32_UINT), DXGI_FORMAT_R32G32_FLOAT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32G32_SINT), DXGI_FORMAT_R32G32_FLOAT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32G32B32_UINT), DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32G32B32_SINT), DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32G32B32A32_UINT), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32G32B32A32_SINT), DXGI_FORMAT_R32G32B32A32_FLOAT);
+        // Non-32-bit integer and already-float/typeless formats stay unchanged.
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R16G16B16A16_UINT), DXGI_FORMAT_R16G16B16A16_UINT);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32_TYPELESS), DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(bit_exact_format(DXGI_FORMAT_R32_FLOAT), DXGI_FORMAT_R32_FLOAT);
     }
 }

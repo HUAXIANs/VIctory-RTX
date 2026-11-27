@@ -156,8 +156,10 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
-/// Where `CS_UpdateHistory` writes reflections (R9G9B9E5 as R32_UINT).
+/// Where `CS_UpdateHistory` writes reflections (R9G9B9E5 packed as R32_UINT at
+/// `s1+48`, or the alternate slot `s1+40` when both alias the same texture).
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+pub(crate) const REFLECTIONS_PACKED: (u8, u32) = (1, 48);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -795,9 +797,219 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     true
 }
 
+/// Whether `R9G9B9E5_SHAREDEXP` (67) textures promoted to `R16G16B16A16_FLOAT`
+/// (10) are sanitized to unsigned finite `[0, 65408]` after writes
+/// (`VICTORY_R9G9B9E5_SANITIZE=0` disables; on by default).
+pub(crate) fn sanitize_r9g9b9e5_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_R9G9B9E5_SANITIZE").is_none_or(|v| v != "0"))
+}
+
+const SANITIZE_SOURCE: &str = r#"
+#define SANITIZE_RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(UAV(u0))"
+cbuffer Size : register(b0) { uint width; uint height; uint depth; uint pad; };
+float sanitize_ch(float v) {
+    uint bits = asuint(v) & 0x7FFFFFFFu;
+    if (bits > 0x7F800000u) return 0.0;
+    return min(max(v, 0.0), 65408.0);
+}
+#ifdef SANITIZE_2D
+RWTexture2DArray<float4> target : register(u0);
+[RootSignature(SANITIZE_RS)]
+[numthreads(8, 8, 1)]
+void sanitize_2d(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height || at.z >= depth) return;
+    float4 c = target[at];
+    target[at] = float4(sanitize_ch(c.r), sanitize_ch(c.g), sanitize_ch(c.b), c.a);
+}
+#endif
+#ifdef SANITIZE_3D
+RWTexture3D<float4> target : register(u0);
+[RootSignature(SANITIZE_RS)]
+[numthreads(8, 8, 2)]
+void sanitize_3d(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height || at.z >= depth) return;
+    float4 c = target[at];
+    target[at] = float4(sanitize_ch(c.r), sanitize_ch(c.g), sanitize_ch(c.b), c.a);
+}
+#endif
+"#;
+
+struct SanitizePass {
+    root: ID3D12RootSignature,
+    pso_2d: ID3D12PipelineState,
+    pso_3d: ID3D12PipelineState,
+    heap: ID3D12DescriptorHeap,
+    step: u32,
+    next: AtomicU32,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for SanitizePass {}
+// SAFETY: as above.
+unsafe impl Sync for SanitizePass {}
+
+fn make_sanitize(device: &ID3D12Device) -> windows::core::Result<SanitizePass> {
+    let mut root: Option<ID3D12RootSignature> = None;
+    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+        let code = crate::host::compile(&format!("#define {part}\n{SANITIZE_SOURCE}"), entry, s!("cs_5_1"))?;
+        // SAFETY: the root signature is embedded in the shader; plain D3D12 creations.
+        unsafe {
+            if root.is_none() {
+                root = Some(device.CreateRootSignature(0, &code)?);
+            }
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&desc)
+        }
+    };
+    let pso_2d = pipeline("SANITIZE_2D", s!("sanitize_2d"))?;
+    let pso_3d = pipeline("SANITIZE_3D", s!("sanitize_3d"))?;
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // SAFETY: plain heap creation and increment query.
+    let (heap, step) = unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: SKY_SLOTS,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        (heap, device.GetDescriptorHandleIncrementSize(kind))
+    };
+    Ok(SanitizePass {
+        root: root.ok_or_else(windows::core::Error::empty)?,
+        pso_2d,
+        pso_3d,
+        heap,
+        step,
+        next: AtomicU32::new(0),
+    })
+}
+
+fn sanitize_pass() -> Option<&'static SanitizePass> {
+    static PASS: OnceLock<Option<SanitizePass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        make_sanitize(&host.device)
+            .inspect_err(|e| tracing::warn!(error = %e, "R9G9B9E5 stand-in sanitizer unavailable"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Sanitizes an `R9G9B9E5_SHAREDEXP` texture backed by an `R16G16B16A16_FLOAT`
+/// stand-in to unsigned finite `[0, 65408]` in place (`NaN -> 0`, `< 0 -> 0`,
+/// `+Inf / > 65408 -> 65408`).
+///
+/// The caller must ensure `texture` is already in `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`.
+/// If `bound_uav` is `Some`, it lies in the list's already-bound view heap (zero
+/// descriptor-heap switch); otherwise the pass falls back to its own ring heap.
+/// Returns `(ran, switched_heaps)`.
+pub(crate) fn sanitize_r9g9b9e5(
+    list: &HostList,
+    texture: &ID3D12Resource,
+    bound_uav: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+) -> (bool, bool) {
+    if !sanitize_r9g9b9e5_on() {
+        return (false, false);
+    }
+    let Some(pass) = sanitize_pass() else {
+        return (false, false);
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+        || d.SampleDesc.Count > 1
+    {
+        return (false, false);
+    }
+    let is_3d = match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => false,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => true,
+        _ => return (false, false),
+    };
+    let width = d.Width as u32;
+    let height = d.Height;
+    let depth = u32::from(d.DepthOrArraySize).max(1);
+    if width == 0 || height == 0 {
+        return (false, false);
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            width,
+            height,
+            depth,
+            is_3d,
+            "sanitizing R9G9B9E5 stand-in (RGBA16F) writes to unsigned finite [0, 65408]"
+        );
+    });
+    let l = &list.list;
+    let words = [width, height, depth, 0u32];
+    let (uav_gpu, switched_heaps) = match bound_uav {
+        Some(gpu) => (gpu, false),
+        None => {
+            let Some(host) = host() else {
+                return (false, false);
+            };
+            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % SKY_SLOTS;
+            // SAFETY: valid heap slot and live texture.
+            let gpu = unsafe {
+                let cpu = pass.heap.GetCPUDescriptorHandleForHeapStart();
+                let gpu = pass.heap.GetGPUDescriptorHandleForHeapStart();
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + (slot * pass.step) as usize };
+                let desc = if is_3d {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: depth },
+                        },
+                    }
+                } else {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                                MipSlice: 0,
+                                FirstArraySlice: 0,
+                                ArraySize: depth,
+                                PlaneSlice: 0,
+                            },
+                        },
+                    }
+                };
+                host.device
+                    .CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&desc), at);
+                list.keep(&pass.heap);
+                l.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(slot * pass.step) }
+            };
+            (gpu, true)
+        }
+    };
+    list.keep(texture);
+    // SAFETY: open command list, live UAV in the currently bound heap, texture in UAV state.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, uav_gpu);
+        l.SetPipelineState(if is_3d { &pass.pso_3d } else { &pass.pso_2d });
+        l.Dispatch(width.div_ceil(8), height.div_ceil(8), if is_3d { depth.div_ceil(2) } else { depth });
+        uav_barrier(l);
+    }
+    (true, switched_heaps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::Interface;
 
     #[test]
     fn settings() {
@@ -825,5 +1037,166 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// Real GPU test: `sanitize_r9g9b9e5` clamps negative, NaN, -Inf, +Inf, and
+    /// >65408 texels in an `R16G16B16A16_FLOAT` stand-in to exact DXGI
+    /// `R9G9B9E5_SHAREDEXP` bounds `[0, 65408]` while preserving valid values and alpha.
+    #[test]
+    fn sanitize_r9g9b9e5_enforces_unsigned_finite_bounds() {
+        let Some(host) = host() else {
+            return;
+        };
+        let pass = make_sanitize(&host.device).expect("sanitize pass");
+        let dev = &host.device;
+        // 4 RGBA16F pixels (u16 IEEE-754 binary16):
+        // px0: [-100.0 (0xD640), 100.0 (0x5640), 100.0 (0x5640), 1.0 (0x3C00)] -> [0, 100, 100, 1]
+        // px1: [qNaN (0x7E00), -Inf (0xFC00), 5.0 (0x4500), 0.5 (0x3800)]      -> [0, 0, 5, 0.5]
+        // px2: [+Inf (0x7C00), 65504.0 (0x7BFF), 65408.0 (0x7BFC), 0.0]        -> [65408, 65408, 65408, 0]
+        // px3: [12.5 (0x4A40), 0.0 (0x0000), -0.0 (0x8000), 1.0 (0x3C00)]      -> [12.5, 0, 0, 1]
+        let input: [[u16; 4]; 4] = [
+            [0xD640, 0x5640, 0x5640, 0x3C00],
+            [0x7E00, 0xFC00, 0x4500, 0x3800],
+            [0x7C00, 0x7BFF, 0x7BFC, 0x0000],
+            [0x4A40, 0x0000, 0x8000, 0x3C00],
+        ];
+        let expected: [[u16; 4]; 4] = [
+            [0x0000, 0x5640, 0x5640, 0x3C00],
+            [0x0000, 0x0000, 0x4500, 0x3800],
+            [0x7BFC, 0x7BFC, 0x7BFC, 0x0000],
+            [0x4A40, 0x0000, 0x0000, 0x3C00],
+        ];
+        // SAFETY: plain D3D12 resource/command-list/fence test calls on our own device.
+        unsafe {
+            let make_res = |ht, desc: &D3D12_RESOURCE_DESC, st| -> ID3D12Resource {
+                let mut r = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: ht, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    st,
+                    None,
+                    &mut r,
+                )
+                .unwrap();
+                r.unwrap()
+            };
+            let buf_d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let tex_d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let up = make_res(D3D12_HEAP_TYPE_UPLOAD, &buf_d, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), p.cast::<u8>(), 32);
+            up.Unmap(0, None);
+            let tex = make_res(D3D12_HEAP_TYPE_DEFAULT, &tex_d, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rb = make_res(D3D12_HEAP_TYPE_READBACK, &buf_d, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
+                        PlaneSlice: 0,
+                    },
+                },
+            };
+            dev.CreateUnorderedAccessView(
+                &tex,
+                None::<&ID3D12Resource>,
+                Some(&uav_desc),
+                pass.heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator =
+                dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    Width: 4,
+                    Height: 1,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            };
+            let tex_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let up_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&up),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            list.CopyTextureRegion(&tex_loc, 0, 0, 0, &up_loc, None);
+            list.ResourceBarrier(&[crate::host::transition(
+                &tex,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            let words = [4u32, 1, 1, 0];
+            list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, pass.heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetPipelineState(&pass.pso_2d);
+            list.Dispatch(1, 1, 1);
+            uav_barrier(&list);
+            list.ResourceBarrier(&[crate::host::transition(
+                &tex,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let rb_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            list.CopyTextureRegion(&rb_loc, 0, 0, 0, &tex_loc, None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            let mut rp = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut rp)).unwrap();
+            let got = std::slice::from_raw_parts(rp.cast::<[u16; 4]>(), 4);
+            for i in 0..4 {
+                assert_eq!(got[i], expected[i], "pixel {i}: got {:04x?}, expected {:04x?}", got[i], expected[i]);
+            }
+            rb.Unmap(0, None);
+        }
     }
 }

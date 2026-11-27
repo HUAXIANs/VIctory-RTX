@@ -158,6 +158,10 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// `R9G9B9E5_SHAREDEXP` stand-in (`RGBA16F`) textures written as UAVs during
+    /// the current `State::bind`, to be sanitized to `[0, 65408]` right after the
+    /// dispatch finishes.
+    static R9G9B9E5_UAV_WRITTEN: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -1574,6 +1578,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        R9G9B9E5_UAV_WRITTEN.with(|v| v.borrow_mut().clear());
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -3267,6 +3272,7 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
+        self.sanitize_r9g9b9e5_uavs(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -3277,7 +3283,74 @@ impl State {
                 self.host_roots[1] = 0;
                 if switched_heaps {
                     self.host_heaps = [0, 0];
+                    self.host_heaps_set = false;
                 }
+            }
+        }
+    }
+
+    /// Sanitizes any `R9G9B9E5_SHAREDEXP` stand-in (`RGBA16F`) textures written
+    /// by the dispatch that just ran.
+    fn sanitize_r9g9b9e5_uavs(&mut self, list: &HostList) {
+        let written = R9G9B9E5_UAV_WRITTEN.with(|v| {
+            let mut b = v.borrow_mut();
+            if b.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *b)
+            }
+        });
+        for res in written {
+            self.sanitize_r9g9b9e5_one(list, res);
+        }
+    }
+
+    /// Sanitizes any `R9G9B9E5_SHAREDEXP` stand-in (`RGBA16F`) render targets
+    /// written by the graphics draw that just ran.
+    fn sanitize_r9g9b9e5_targets(&mut self, list: &HostList) {
+        if !crate::ambient::sanitize_r9g9b9e5_on() {
+            return;
+        }
+        let mut to_clean = Vec::new();
+        for &t in &self.targets {
+            if t != 0 && crate::resource::is_r9g9b9e5_stand_in(t as This) && !to_clean.contains(&t) {
+                to_clean.push(t);
+            }
+        }
+        for res in to_clean {
+            self.sanitize_r9g9b9e5_one(list, res);
+        }
+    }
+
+    /// Sanitizes one `R9G9B9E5_SHAREDEXP` stand-in (`RGBA16F`) texture in place
+    /// to unsigned finite `[0, 65408]`, using a dynamic slot in the bound view
+    /// heap when available so no `SetDescriptorHeaps` flush is needed.
+    fn sanitize_r9g9b9e5_one(&mut self, list: &HostList, res: usize) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let Some(copy) = crate::resource::host_copy(res as This) else {
+            return;
+        };
+        crate::list::ensure_state(list, res as This, UNORDERED_ACCESS);
+        let bound_uav = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+            .and_then(|heap| {
+                let slot = heap.dynamic(1)?;
+                if heap.r9g9b9e5_uav_at(slot, &copy.texture) {
+                    self.dynamic.push((self.heaps[0], slot, 1));
+                    Some(heap.gpu_handle(slot))
+                } else {
+                    crate::descriptor::release_dynamic(self.heaps[0], slot, 1);
+                    None
+                }
+            });
+        let (ran, switched_heaps) = crate::ambient::sanitize_r9g9b9e5(list, &copy.texture, bound_uav);
+        if ran {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            if switched_heaps {
+                self.host_heaps = [0, 0];
+                self.host_heaps_set = false;
             }
         }
     }
@@ -3285,7 +3358,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Returns `(recorded, switched_heaps)`.
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> (bool, bool) {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, REFLECTIONS_PACKED, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return (false, false);
         };
@@ -3313,13 +3386,14 @@ impl State {
             let desc = unsafe { host.GetDesc() };
             Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
-        let at = match role {
-            Role::Resolve => LIGHT,
-            Role::Radiance => RADIANCE,
-            Role::Air => AIR,
-            Role::Reflect => REFLECTIONS,
+        let image = match role {
+            Role::Resolve => entry(ResourceType::Uav, LIGHT),
+            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
+            Role::Air => entry(ResourceType::Uav, AIR),
+            Role::Reflect => entry(ResourceType::Uav, REFLECTIONS_PACKED)
+                .filter(|(of, _)| of.Format.0 == 42)
+                .or_else(|| entry(ResourceType::Uav, REFLECTIONS)),
         };
-        let image = entry(ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
             Role::Radiance | Role::Air | Role::Reflect => image,
@@ -3427,7 +3501,7 @@ impl State {
         }
         let _ = write!(text, " tables {:?}", self.reads(compute));
         if !compute && !list_slots().is_empty() {
-            text.push_str(&self.slots_text());
+            text.push_str(&self.slots_text(compute));
         }
         text
     }
@@ -3448,7 +3522,7 @@ impl State {
     /// dword 688. A word that is a small number by chance and names a
     /// texture gets a line too.
     #[cfg(feature = "diagnostics")]
-    fn slots_text(&self) -> String {
+    fn slots_text(&self, compute: bool) -> String {
         use std::fmt::Write;
         const MATERIALS: u32 = 160;
         const GLOBAL: u32 = 688;
@@ -3473,7 +3547,7 @@ impl State {
         let t = stage.translated();
         let mut text = String::new();
         let entry = |slot: u8, dwords: u32| -> Option<View> {
-            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else {
+            let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 return None;
             };
             crate::descriptor::view(table + u64::from(dwords) * 4)
@@ -3503,7 +3577,7 @@ impl State {
                 Some(_) => {}
                 // A texture read through the table: the title slot it sits in.
                 None => {
-                    let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                    let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                         continue;
                     };
                     match heap.index(table + u64::from(u.table_offset_dwords) * 4) {
@@ -3641,6 +3715,8 @@ impl State {
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
+                    self.sanitize_r9g9b9e5_targets(list);
+                    self.sanitize_r9g9b9e5_uavs(list);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -4116,6 +4192,8 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.sanitize_r9g9b9e5_targets(list);
+            self.sanitize_r9g9b9e5_uavs(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4221,6 +4299,8 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.sanitize_r9g9b9e5_targets(list);
+            self.sanitize_r9g9b9e5_uavs(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4520,6 +4600,7 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
+            self.sanitize_r9g9b9e5_uavs(list);
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
             {
@@ -4529,11 +4610,14 @@ impl State {
                     self.host_roots[1] = 0;
                     if switched_heaps {
                         self.host_heaps = [0, 0];
+                        self.host_heaps_set = false;
                     }
                 }
             }
         } else {
             self.drew(Some(p));
+            self.sanitize_r9g9b9e5_targets(list);
+            self.sanitize_r9g9b9e5_uavs(list);
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
@@ -4825,6 +4909,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            if crate::ambient::sanitize_r9g9b9e5_on() && crate::resource::is_r9g9b9e5_stand_in(*resource as This) {
+                R9G9B9E5_UAV_WRITTEN.with(|v| {
+                    let mut b = v.borrow_mut();
+                    if !b.contains(resource) {
+                        b.push(*resource);
+                    }
+                });
+            }
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);

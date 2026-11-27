@@ -106,6 +106,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
             )
             || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
             || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&s.hash.as_str())
+            || (s.stage == "compute" && s.container.windows(b"CS_BakeLUT".len()).any(|w| w == b"CS_BakeLUT"))
     })
 }
 
