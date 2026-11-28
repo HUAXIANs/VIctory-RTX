@@ -92,8 +92,11 @@ impl Placed {
         if !free {
             return None;
         }
-        copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        let whole = copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
+        if whole {
+            return Some(bytes);
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)

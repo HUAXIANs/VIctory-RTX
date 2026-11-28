@@ -1245,7 +1245,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // The title names the far plane first on inverted depth (`near=10000, far=0.15`);
+    // Streamline requires `near < far` so DLSS depth linearization and disocclusion
+    // separation on foliage and character silhouettes match the real scene depth.
+    let ordered = camera.planes_in_order();
+    let constants = ordered.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {

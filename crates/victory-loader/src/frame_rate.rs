@@ -150,6 +150,175 @@ pub const LIMITER_ON: usize = 0x7453ec9;
 /// 50 ms): +0 and +4 times, +0xc the step in seconds, +0x10 in milliseconds.
 pub const TIMERS: [usize; 7] = [0xa943788, 0x856c6b4, 0xabbef40, 0xa958358, 0xa958380, 0x74fa558, 0xa943768];
 
+/// Original shared `.rdata` float `1.0 / 15.0` (`0.06666667f`, 66.67 ms) read by
+/// both simulation timer clamps (`+0x2226045` and `+0x2226833`) and 20+ other
+/// call sites. Never overwritten in place; instead [`apply_max_dt`] writes the
+/// requested `max_dt` float into the verified zero-padded `.rdata` tail slot
+/// [`MAX_DT_SLOT`] and redirects ONLY the two timer-clamp instructions.
+pub const MAX_DT_ORIG_CONST: usize = 0x6159ec0;
+/// Verified zero-padded 16-byte-aligned `.rdata` tail slot in
+/// `game_scarlett_master.exe` 1.0.2.1 (`.rdata` VA `0x5f41000`, `VSize`
+/// `0x8a0c0c`, end `0x67e1c0c`; page tail `0x67e1ff0..0x67e2000` is zero).
+pub const MAX_DT_SLOT: usize = 0x67e1ff0;
+
+/// A simulation timer clamp instruction (`vmovss xmm*, dword ptr [rip + disp32]`)
+/// whose RIP-relative displacement points at [`MAX_DT_ORIG_CONST`] (`1/15 s`).
+pub struct MaxDtSite {
+    pub at: usize,
+    /// Offset of the 4-byte RIP-relative displacement inside `bytes`.
+    pub disp_offset: usize,
+    pub bytes: &'static [u8],
+}
+
+/// The two simulation timer max-dt clamps in `game_scarlett_master.exe` 1.0.2.1.
+pub const MAX_DT_SITES: [MaxDtSite; 2] = [
+    // +0x2226040 (`Timer::Step`):
+    //   test r9b, r9b ; je +0x51 ; vmovss xmm3, [rip+0x03f33e73] (0x6159ec0) ;
+    //   cmp byte [rip+0x0522dc6c], 0 ; vminss xmm0, xmm3, xmm1
+    MaxDtSite {
+        at: 0x2226040,
+        disp_offset: 9,
+        bytes: &[
+            0x45, 0x84, 0xc9, 0x74, 0x51, 0xc5, 0xfa, 0x10, 0x1d, 0x73, 0x3e, 0xf3, 0x03, 0x80, 0x3d, 0x6c, 0xdc, 0x22,
+            0x05, 0x00, 0xc5, 0xe2, 0x5d, 0xc1,
+        ],
+    },
+    // +0x2226833 (secondary timer clamp):
+    //   vmovss xmm0, [rip+0x03f33685] (0x6159ec0) ;
+    //   cmp byte [rip+0x0522d47e], 1 ; mov eax, [rip+0x08731b10]
+    MaxDtSite {
+        at: 0x2226833,
+        disp_offset: 4,
+        bytes: &[
+            0xc5, 0xfa, 0x10, 0x05, 0x85, 0x36, 0xf3, 0x03, 0x80, 0x3d, 0x7e, 0xd4, 0x22, 0x05, 0x01, 0x8b, 0x05, 0x10,
+            0x1b, 0x73, 0x08,
+        ],
+    },
+];
+
+/// Parses `VICTORY_MAX_DT_MS` (milliseconds, `0`/`off` disables; valid range
+/// `67..=500` ms to raise the 66.67 ms / 15 FPS simulation floor without
+/// allowing unbounded physics steps).
+pub fn parse_max_dt_ms(spec: &str) -> Option<f32> {
+    let s = spec.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0" {
+        return None;
+    }
+    s.parse::<f32>()
+        .ok()
+        .filter(|ms| ms.is_finite() && (67.0..=500.0).contains(ms))
+}
+
+/// Reads `VICTORY_MAX_DT_MS` from the environment (`None` if unset, `0`/`off`,
+/// or out of range).
+pub fn asked_max_dt_ms() -> Option<f32> {
+    let spec = std::env::var("VICTORY_MAX_DT_MS").ok()?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+        return None;
+    }
+    let ms = parse_max_dt_ms(trimmed);
+    if ms.is_none() {
+        eprintln!("VIctory: VICTORY_MAX_DT_MS={spec}: expected 0/off or milliseconds in 67..=500");
+    }
+    ms
+}
+
+/// Redirects each timer clamp site in `sites` to a fresh float stored at
+/// `base + slot`, preventing slow-motion whenever native FPS dips below 15 FPS.
+/// Verifies every site's exact bytes AND verifies `slot` is zero-initialized
+/// before modifying anything.
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn apply_max_dt(
+    base: usize,
+    size: usize,
+    max_dt_ms: f32,
+    slot: usize,
+    sites: &[MaxDtSite],
+) -> Vec<Patched> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if slot.checked_add(4).is_none_or(|end| end > size) {
+        return vec![Patched::Failed("max_dt slot outside the image"); sites.len()];
+    }
+    let slot_ptr = (base + slot) as *mut u8;
+    // SAFETY: checked inside the mapped image.
+    let existing_slot = unsafe { std::slice::from_raw_parts(slot_ptr as *const u8, 4) };
+    let val_bytes = (max_dt_ms / 1000.0_f32).to_le_bytes();
+    if existing_slot != [0, 0, 0, 0] && existing_slot != val_bytes {
+        tracing::warn!(
+            slot = format_args!("{slot:#x}"),
+            "max_dt: slot is not zero-padded (another build?); leaving timer clamps untouched"
+        );
+        return vec![Patched::Differs; sites.len()];
+    }
+
+    // Verify all sites first so we never write the slot if no site matches.
+    let mut results = Vec::with_capacity(sites.len());
+    let mut ready = Vec::new();
+    for (idx, site) in sites.iter().enumerate() {
+        if site.disp_offset + 4 > site.bytes.len() || site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+            results.push(Patched::Failed("outside the image"));
+            continue;
+        }
+        let next_rip = site.at + site.disp_offset + 4;
+        let Ok(disp) = i32::try_from(slot as i64 - next_rip as i64) else {
+            results.push(Patched::Failed("slot out of rip32 range"));
+            continue;
+        };
+        let at = base + site.at;
+        // SAFETY: checked inside the mapped image.
+        let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.bytes.len()) };
+        if there != site.bytes {
+            results.push(Patched::Differs);
+            continue;
+        }
+        results.push(Patched::Done);
+        ready.push((idx, at + site.disp_offset, disp));
+    }
+    if ready.is_empty() {
+        return results;
+    }
+
+    // Write the new max_dt float into the verified zero-padded `.rdata` tail slot.
+    let mut old_slot = 0u32;
+    // SAFETY: mapped image page, no title thread running yet.
+    unsafe {
+        if VirtualProtect(slot_ptr.cast(), 4, PAGE_READWRITE, &mut old_slot) == 0 {
+            return vec![Patched::Failed("Windows would not make max_dt slot writable"); sites.len()];
+        }
+        std::ptr::copy_nonoverlapping(val_bytes.as_ptr(), slot_ptr, 4);
+        VirtualProtect(slot_ptr.cast(), 4, old_slot, &mut old_slot);
+    }
+
+    for (idx, disp_addr, disp) in ready {
+        let mut old = 0u32;
+        let disp_bytes = disp.to_le_bytes();
+        // SAFETY: mapped image code, no title thread running yet.
+        unsafe {
+            if VirtualProtect(disp_addr as *const _, 4, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                results[idx] = Patched::Failed("Windows would not make disp32 writable");
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(disp_bytes.as_ptr(), disp_addr as *mut u8, 4);
+            VirtualProtect(disp_addr as *const _, 4, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), disp_addr as *const _, 4);
+        }
+        tracing::info!(
+            site = format_args!("{:#x}", sites[idx].at),
+            slot = format_args!("{slot:#x}"),
+            max_dt_ms,
+            "max_dt: timer clamp redirected to prevent slow-motion below 15 FPS (VICTORY_MAX_DT_MS)"
+        );
+    }
+    results
+}
+
 /// What goes at a site of `kind` for `rate`.
 pub fn replacement(kind: Kind, rate: u32) -> Vec<u8> {
     match kind {
@@ -330,6 +499,59 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(place.add(0x200), other.len()), &other[..]);
             let rate: extern "system" fn() -> f32 = std::mem::transmute(place.add(0x300));
             assert_eq!(rate(), 60.0);
+            VirtualFree(place.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn max_dt_sites_decode_and_parse() {
+        assert_eq!(parse_max_dt_ms("125"), Some(125.0));
+        assert_eq!(parse_max_dt_ms("0"), None);
+        assert_eq!(parse_max_dt_ms("off"), None);
+        assert_eq!(parse_max_dt_ms("60"), None);
+        assert_eq!(parse_max_dt_ms("600"), None);
+        for site in &MAX_DT_SITES {
+            let disp = i32::from_le_bytes(site.bytes[site.disp_offset..site.disp_offset + 4].try_into().unwrap());
+            let next_rip = site.at + site.disp_offset + 4;
+            assert_eq!(next_rip as i64 + i64::from(disp), MAX_DT_ORIG_CONST as i64);
+        }
+        assert_eq!(MAX_DT_SLOT - (MAX_DT_SITES[0].at + MAX_DT_SITES[0].disp_offset + 4), 0x045bbfa3);
+        assert_eq!(MAX_DT_SLOT - (MAX_DT_SITES[1].at + MAX_DT_SITES[1].disp_offset + 4), 0x045bb7b5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn max_dt_patch_redirects_vmovss_without_touching_shared_const() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: fresh executable memory allocated and freed within this test.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!place.is_null());
+            // Build `vmovss xmm0, [rip + disp32] ; ret` matching MAX_DT_SITES[1]'s instruction.
+            let mut fn_bytes = MAX_DT_SITES[1].bytes[..8].to_vec();
+            let orig_target = 0x2000usize;
+            let orig_disp = (orig_target as i32) - (0x100 + 8);
+            fn_bytes[4..8].copy_from_slice(&orig_disp.to_le_bytes());
+            fn_bytes.push(0xc3);
+            std::ptr::copy_nonoverlapping(fn_bytes.as_ptr(), place.add(0x100), fn_bytes.len());
+            let orig_val: f32 = 1.0 / 15.0;
+            std::ptr::copy_nonoverlapping(orig_val.to_le_bytes().as_ptr(), place.add(orig_target), 4);
+
+            let site = [MaxDtSite {
+                at: 0x100,
+                disp_offset: 4,
+                bytes: Box::leak(fn_bytes[..8].to_vec().into_boxed_slice()),
+            }];
+            let load: extern "system" fn() -> f32 = std::mem::transmute(place.add(0x100));
+            assert!((load() - orig_val).abs() < 1e-6);
+
+            let slot = 0x3ff0usize;
+            let done = apply_max_dt(place as usize, 0x10000, 125.0, slot, &site);
+            assert_eq!(done, [Patched::Done]);
+            assert!((load() - 0.125).abs() < 1e-6);
+            // Shared original constant untouched!
+            let shared = f32::from_le_bytes(*(place.add(orig_target) as *const [u8; 4]));
+            assert!((shared - orig_val).abs() < 1e-6);
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
     }

@@ -362,23 +362,58 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 
 #ifdef AIR
 RWTexture3D<float3> scattered : register(u0);
-// No more than a multiple of the light around: of the room as the last
-// seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// Bound atmospheric inscattering by the room/scene brightness and suppress
+// BVH-off outdoor skybox color leaks (green/pink/cyan veil) inside dark rooms.
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+    float3 c = scattered[at];
+    if (any(isnan(c)) || any(isinf(c))) {
+        scattered[at] = 0.0;
+        return;
+    }
+    c = max(c, 0.0);
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 room_col = max(cells[CELLS].rgb, 0.0);
+    float room = dot(room_col, LUMA);
+    float3 seen_there = max(float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w), 0.0);
+    float seen_luma = min(dot(seen_there, LUMA), room * 2.5 + 0.15);
+    // Geometric indoor detection from this frame's 64x36 placed depth cells:
+    // closed rooms (even brightly lit cafes or sunlit parole rooms) have high near
+    // geometry coverage and near-zero sky pixels, preventing BVH-off sky fog leaks.
+    float near_hits = 0.0;
+    float sky_hits = 0.0;
+    for (uint sy = 0; sy < 4; sy++) {
+        for (uint sx = 0; sx < 4; sx++) {
+            float cz = cells[CELLS + 1 + (sy * 9 + 4) * CX + (sx * 16 + 8)].z;
+            near_hits += (cz > 0.0 && cz < 45.0) ? 1.0 : 0.0;
+            sky_hits += (cz >= 300.0) ? 1.0 : 0.0;
+        }
+    }
+    float near_share = near_hits / 16.0;
+    float sky_share = sky_hits / 16.0;
+    float geom_indoor = saturate((near_share - 0.72) / 0.16) * saturate((0.18 - sky_share) / 0.12);
+    float indoor = max(geom_indoor, saturate((0.55 - room) / 0.35));
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
+    float outdoor_cap = air * lerp(room, seen_luma, far) * (0.20 + 0.80 * far);
+    float indoor_cap = (room * 0.025 + 0.0002) * (0.15 + 0.85 * far * far);
+    float cap = lerp(outdoor_cap, indoor_cap, indoor);
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (indoor > 0.01 && has > 1e-6) {
+        float3 room_tint = room > 1e-4 ? (room_col / room) : float3(1.0, 0.98, 0.95);
+        room_tint = lerp(float3(1.0, 1.0, 1.0), clamp(room_tint, 0.4, 1.6), 0.5);
+        c = lerp(c, room_tint * has, indoor * 0.92);
+        has = dot(c, LUMA);
+    }
+    if (has > cap && has > 1e-6) {
+        scattered[at] = c * (cap / has);
+    } else {
+        scattered[at] = c;
+    }
 }
 #endif
 
@@ -427,23 +462,44 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 3.0 * all);
+    found = clamp(found, 0.1 * all, 2.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
+    if (has > 32.0) {
+        was *= 32.0 / has;
+        has = 32.0;
+    }
     if (once > 0.5) {
-        // Transparent layer (`MISS_ALPHA`, glasses/windows/water foam): indoors
-        // replace leaked outdoor sky/trees with soft room light; outdoors over
-        // sunlit water keep the title's reflection so foam/wakes stay bright.
-        float room = dot(cells[CELLS].rgb, LUMA);
-        float indoor = saturate((0.45 - room) / 0.25);
-        float limit = max(room * 2.5, 0.35);
-        float overbright = saturate((has - limit) / limit);
+        // Transparent layer (`MISS_ALPHA`, glasses/windows/doorframes/water foam):
+        // indoors cleanly replace leaked outdoor sky and firefly sparkles with soft
+        // room light; outdoors over sunlit water keep bounded reflections bright.
+        float3 room_col = max(cells[CELLS].rgb, 0.0);
+        float room = dot(room_col, LUMA);
+        float near_hits = 0.0;
+        float sky_hits = 0.0;
+        for (uint sy = 0; sy < 4; sy++) {
+            for (uint sx = 0; sx < 4; sx++) {
+                float cz = cells[CELLS + 1 + (sy * 9 + 4) * CX + (sx * 16 + 8)].z;
+                near_hits += (cz > 0.0 && cz < 45.0) ? 1.0 : 0.0;
+                sky_hits += (cz >= 300.0) ? 1.0 : 0.0;
+            }
+        }
+        float geom_indoor = saturate((near_hits / 16.0 - 0.72) / 0.16) * saturate((0.18 - sky_hits / 16.0) / 0.12);
+        float indoor = max(geom_indoor, saturate((0.55 - room) / 0.20));
+        float limit = max(room * 2.0, 0.25);
+        float overbright = saturate((has - limit) / max(limit, 0.1));
+        if (has > limit && has > 1e-6) {
+            was *= limit / has;
+        }
         float blend = max(indoor, overbright);
-        if (blend <= 0.001) return;
-        float3 safe = lerp(found, cells[CELLS].rgb * level, 0.5);
+        if (blend <= 0.001) {
+            reflected[at.xy] = was;
+            return;
+        }
+        float3 safe = lerp(found, room_col * level, 0.5);
         reflected[at.xy] = lerp(was, safe, blend);
         return;
     }
@@ -466,6 +522,12 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+static const float BAYER4[16] = {
+     0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0,
+    12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0,
+     3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0,
+    15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
+};
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -479,22 +541,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // Contact-crease ambient occlusion with tight screen radius (<= 24 px),
+    // near-field fade (< 20 m) and depth-discontinuity reject so distant trees,
+    // ridges and backlit limbs never get coarse dark dithered halos.
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
-    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
-    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+    float px = min(radius * size.y / (2.0 * tan_y * max(c.z, 0.1)), 24.0);
+    float dist_fade = saturate((20.0 - c.z) / 10.0);
+    float bayer = BAYER4[((uint(p.y) & 3u) << 2) | (uint(p.x) & 3u)];
+    if (strength > 0.0 && px >= 1.5 && dist_fade > 0.001) {
         float sum = 0.0;
         const int N = 12;
+        float inv_r2 = 1.0 / max(radius * radius, 1e-4);
+        float max_dz = max(radius * 1.5, 0.25);
         for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
+            float a = i * 2.399963 + bayer * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            float3 s = seen(p + int2(round(o)), size);
+            if (s.z >= 999.0) continue;
+            float3 v = s - c;
             float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            float dz_w = saturate(1.0 - abs(v.z) / max_dz);
+            float over = dot(v, n) - 0.004 * c.z - 0.006;
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2) * dz_w;
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        open = saturate(1.0 - strength * dist_fade * 1.8 * sum / N);
     }
     float3 found;
     if (constant > 0.0) {
@@ -502,9 +572,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         light[p] = pack(found);
         return;
     }
-    // Between the four points around, those at its own depth first; which
-    // four is dithered a little.
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    // Smooth depth-aware bilinear lookup across the 160x90 probe grid without
+    // unfiltered per-pixel random jitter (which caused worm speckles on backlit edges).
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
@@ -513,7 +583,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        float w = (b.x * b.y + 1e-3) / (0.05 + abs(z - c.z) / max(c.z, 0.25));
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
@@ -526,13 +596,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     found = max(found, float3(1.0, 0.98, 0.94) * FLOOR * open);
     float3 was = unpack(light[p]);
+    if (any(isnan(was)) || any(isinf(was))) was = 0.0;
     // Magenta/violet probe garbage left in memory (ported from VIctory-NVIDIA 826ba15).
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    // Reject only extreme corrupted R9G9B9E5 firefly spikes while preserving smooth
+    // outdoor sky light in shadows (no binary dark-luma cutoff).
+    float has = dot(was, LUMA);
+    if (has > 64.0) {
+        was = 0.0;
+        has = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
-    float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 hue_was = was / max(dot(was, LUMA), 1e-6);
     float3 hue_now = found / max(dot(found, LUMA), 1e-6);
@@ -787,7 +864,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = 2.5f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if role == Role::Miss {
         if views.alpha_indoor { 1.0f32 } else { 0.0 }

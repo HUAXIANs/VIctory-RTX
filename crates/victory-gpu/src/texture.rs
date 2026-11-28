@@ -1362,6 +1362,12 @@ impl Staging {
     /// without noting the asking: the check at submission sees the same.
     fn unwritten_since_filled(&self) -> bool {
         let (start, size) = (self.memory as usize, self.read);
+        // Physical pages mapped at another virtual alias (`shown_elsewhere`)
+        // receive DirectStorage/title writes invisible to GetWriteWatch on
+        // `start..start+size`; never skip a one-shot bake upload for them.
+        if !crate::inplace::shown_elsewhere(start & !0xffff, start.saturating_add(size)).is_empty() {
+            return false;
+        }
         let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.asked == 0 || last.hash.is_none() && self.once.load(std::sync::atomic::Ordering::Relaxed) {
             return false;

@@ -75,8 +75,20 @@ unsafe impl Sync for Host {}
 /// the submission count they wait for. The title's descriptor writes and
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+/// texture (a device hang). Sharded by thread to avoid global lock contention
+/// across thin-translation, descriptor-sync, and landing workers.
+const RETIRED_SHARDS: usize = 16;
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_SHARDS] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_SHARDS];
+static RETIRED_NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+    thread_local! {
+        static SHARD: usize = RETIRED_NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % RETIRED_SHARDS;
+    }
+    let idx = SHARD.with(|&s| s);
+    &RETIRED[idx]
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -420,10 +432,11 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 
 /// Whether periodic sweeps run asynchronously on a low-priority background
 /// thread without stalling the submitting thread or draining flights in the air
-/// (`VICTORY_SWEEP_ASYNC=0` reverts to synchronous settle + sweep).
+/// (default off — synchronous `!flying()` sweep prevents concurrent heap/texture
+/// eviction under live GPU frames; `VICTORY_SWEEP_ASYNC=1` opts in).
 fn sweep_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !upcheck::on() && std::env::var_os("VICTORY_SWEEP_ASYNC").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| !upcheck::on() && std::env::var_os("VICTORY_SWEEP_ASYNC").is_some_and(|v| v == "1"))
 }
 
 /// Wakes the background sweep thread without blocking the submitting thread.
@@ -542,54 +555,27 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_shard()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
 }
 
-thread_local! {
-    static RETIRE_TLS: std::cell::RefCell<Vec<ID3D12Resource>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-const RETIRE_TLS_BATCH: usize = 64;
-
-/// Flushes any per-thread batched retired resources into `RETIRED` in a single
-/// lock acquisition.
-pub(crate) fn flush_retired_tls() {
-    RETIRE_TLS.with(|tls| {
-        let mut buf = tls.borrow_mut();
-        if buf.is_empty() {
-            return;
-        }
-        let queued = crate::queue::queued();
-        let started = STARTED.load(Ordering::Acquire) + queued;
-        let n = buf.len() as u64;
-        if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-            RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
-            buf.clear();
-            return;
-        }
-        RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
-        let mut r = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        r.reserve(buf.len());
-        for obj in buf.drain(..) {
-            r.push_back((started, Retired::Resource(obj)));
-        }
-    });
-}
-
-/// [`retire`] for a resource, batched per thread to avoid taking `RETIRED`
-/// and querying submission state on every dynamic descriptor slot.
+/// [`retire`] for a resource: retired directly into `RETIRED` so background
+/// threads never trap `ID3D12Resource` handles in un-flushed thread-local pools.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let flush = RETIRE_TLS.with(|tls| {
-        let mut buf = tls.borrow_mut();
-        buf.push(object);
-        buf.len() >= RETIRE_TLS_BATCH
-    });
-    if flush || crate::residency::pressured() {
-        flush_retired_tls();
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        drop(object);
+        return;
     }
+    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    retired_shard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -607,23 +593,24 @@ fn bury_lag() -> u64 {
 }
 
 /// Whether retired D3D12 resources are dropped asynchronously on a background
-/// reaper thread (`VICTORY_BURY_ASYNC=0` drops them inline on `victory-relay`).
+/// reaper thread (default off — inline deterministic drop prevents delayed
+/// VRAM freeing under pressure; `VICTORY_BURY_ASYNC=1` opts in).
 fn bury_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASYNC").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASYNC").is_some_and(|v| v == "1"))
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]) inline.
 fn bury_now(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for shard in &RETIRED {
+        let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
+        if n > 0 {
+            done.extend(retired.drain(..n));
         }
-        retired.drain(..n).collect()
-    };
+    }
     drop(done);
 }
 
@@ -3789,20 +3776,6 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
     if !late() {
-        return;
-    }
-    if relay() && matches!(why, WHY_FENCE | WHY_VALUE) {
-        // Under the relay, fence and memory-value waits only need items
-        // already queued up to `want` to finish landing; taking `host.submitted`
-        // here would stall `victory-submit` and starve the GPU behind it.
-        let want = {
-            let l = line();
-            if l.line.is_empty() && !l.settling {
-                return;
-            }
-            l.seq
-        };
-        relay_wait(why, |l| l.landed_seq >= want || (l.line.is_empty() && !l.settling));
         return;
     }
     let _site = crate::hangwatch::at(&"settle_now (present, fence or value wait): settling under the submission lock");
@@ -9937,19 +9910,19 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
-pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) -> bool {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
             // SAFETY: timing only: the caller vouches for the source.
             unsafe { std::ptr::copy(src, dst, len) };
-            return;
+            return true;
         }
-        2 => return,
+        2 => return false,
         _ => {}
     }
     if len == 0 {
-        return;
+        return true;
     }
     if title_dst {
         // (V2, `VICTORY_SOFT_VIEWS`) As in [`write_mapped`].
@@ -9967,7 +9940,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
     if ask_first && !crate::texture::committed(dst, len) {
-        return;
+        return false;
     }
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
@@ -9986,14 +9959,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
-        return;
+        return true;
     }
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
-        return;
+        return false;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
@@ -10006,6 +9979,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    false
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never

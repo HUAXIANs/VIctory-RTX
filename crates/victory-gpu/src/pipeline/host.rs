@@ -778,6 +778,9 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        if !samplers.is_empty() {
+            super::library::register_static_samplers(&host.device, &samplers);
+        }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -786,8 +789,12 @@ impl HostPipeline {
             }
         };
         // (Fox T, `VICTORY_SAMPLERS_MADE`) Whether it has static samplers
-        // (`library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // (`library::with_static_samplers`). Static-sampler pipelines use a
+        // `"ds1"` library namespace so old random-order cached entries are never
+        // loaded; new ones are built under deterministic `static-samplers.bin`
+        // slot order and cached cleanly across runs.
+        let has_static_samplers = !samplers.is_empty();
+        let _samplers = super::library::with_static_samplers(has_static_samplers);
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -804,7 +811,8 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let kind = if has_static_samplers { "compute ds1" } else { "compute" };
+            let name = super::library::name(kind, &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -859,8 +867,9 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
+            let kind = if has_static_samplers { "mesh triangles ds1" } else { "mesh triangles" };
             let name = super::library::name(
-                "mesh triangles",
+                kind,
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
@@ -936,14 +945,26 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
+        let name = |gs: Option<&Vec<u8>>| match (gs, has_static_samplers) {
+            (Some(gs), true) => super::library::name(
+                "graphics rectangles ds1",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
+            (Some(gs), false) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
-            None => super::library::name(
+            (None, true) => super::library::name(
+                "graphics ds1",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &state,
+            ),
+            (None, false) => super::library::name(
                 "graphics",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],

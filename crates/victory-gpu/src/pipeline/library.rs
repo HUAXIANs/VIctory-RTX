@@ -497,14 +497,193 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+/// Ordered table of unique static sampler states (`[u32; 10]` each) registered
+/// on this device so NVIDIA's internal static-sampler TSC indices match across
+/// launches and cached static-sampler pipelines load without sampler mixups.
+const STATIC_SAMPLERS_FILE: &str = "static-samplers.bin";
+const STATIC_SAMPLERS_MAGIC: &[u8; 8] = b"VSSM\x01\x00\x00\x00";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+
+/// Canonical 40-byte state key for a static sampler (excludes register, space,
+/// and shader visibility, which do not affect hardware sampler state).
+pub(crate) type StaticSamplerKey = [u32; 10];
+
+pub(crate) fn static_sampler_key(s: &D3D12_STATIC_SAMPLER_DESC) -> StaticSamplerKey {
+    [
+        s.Filter.0 as u32,
+        s.AddressU.0 as u32,
+        s.AddressV.0 as u32,
+        s.AddressW.0 as u32,
+        s.MipLODBias.to_bits(),
+        s.MaxAnisotropy,
+        s.ComparisonFunc.0 as u32,
+        s.BorderColor.0 as u32,
+        s.MinLOD.to_bits(),
+        s.MaxLOD.to_bits(),
+    ]
+}
+
+fn desc_from_key(k: StaticSamplerKey) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(k[0] as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(k[1] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(k[2] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(k[3] as i32),
+        MipLODBias: f32::from_bits(k[4]),
+        MaxAnisotropy: k[5],
+        ComparisonFunc: D3D12_COMPARISON_FUNC(k[6] as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(k[7] as i32),
+        MinLOD: f32::from_bits(k[8]),
+        MaxLOD: f32::from_bits(k[9]),
+        ShaderRegister: 0,
+        RegisterSpace: victory_shader::emit::SAMPLER_SPACE,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+fn pin_single_static_sampler(
+    device: &ID3D12Device,
+    key: StaticSamplerKey,
+) -> windows::core::Result<ID3D12RootSignature> {
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    let sampler = desc_from_key(key);
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 0,
+                pParameters: std::ptr::null(),
+                NumStaticSamplers: 1,
+                pStaticSamplers: &sampler,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    // SAFETY: `sampler` and `desc` live through serialization; `blob` lives through creation.
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
+#[derive(Default)]
+struct StaticSamplerRegistry {
+    preloaded: bool,
+    order: Vec<StaticSamplerKey>,
+    seen: HashSet<StaticSamplerKey>,
+    /// Retained 1-sampler root signatures so the driver never recycles a
+    /// registered static-sampler hardware slot during the process lifetime.
+    roots: Vec<ID3D12RootSignature>,
+}
+
+// SAFETY: `ID3D12RootSignature` is free-threaded; all mutations happen under `STATIC_SAMPLER_REG`.
+unsafe impl Send for StaticSamplerRegistry {}
+// SAFETY: as above.
+unsafe impl Sync for StaticSamplerRegistry {}
+
+static STATIC_SAMPLER_REG: OnceLock<RwLock<StaticSamplerRegistry>> = OnceLock::new();
+
+fn static_sampler_reg() -> &'static RwLock<StaticSamplerRegistry> {
+    STATIC_SAMPLER_REG.get_or_init(|| RwLock::new(StaticSamplerRegistry::default()))
+}
+
+fn load_static_sampler_keys(path: &std::path::Path) -> Vec<StaticSamplerKey> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if bytes.len() < 8 || &bytes[..8] != STATIC_SAMPLERS_MAGIC || !(bytes.len() - 8).is_multiple_of(40) {
+        return Vec::new();
+    }
+    bytes[8..]
+        .chunks_exact(40)
+        .map(|chunk| std::array::from_fn(|i| u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap())))
+        .collect()
+}
+
+fn save_static_sampler_keys(dir: &std::path::Path, order: &[StaticSamplerKey]) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut out = Vec::with_capacity(8 + order.len() * 40);
+    out.extend_from_slice(STATIC_SAMPLERS_MAGIC);
+    for key in order {
+        for word in key {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    if let Err(e) = write_atomically(&dir.join(STATIC_SAMPLERS_FILE), &out) {
+        tracing::warn!(error = %e, "static sampler table not saved");
+    }
+}
+
+fn ensure_preloaded(reg: &mut StaticSamplerRegistry, device: &ID3D12Device) {
+    if reg.preloaded {
+        return;
+    }
+    reg.preloaded = true;
+    let Some(dir) = DIR.get() else {
+        return;
+    };
+    let keys = load_static_sampler_keys(&dir.join(STATIC_SAMPLERS_FILE));
+    let mut ok = 0usize;
+    for key in keys {
+        if !reg.seen.insert(key) {
+            continue;
+        }
+        reg.order.push(key);
+        if let Ok(root) = pin_single_static_sampler(device, key) {
+            reg.roots.push(root);
+            ok += 1;
+        }
+    }
+    if ok > 0 {
+        tracing::info!(samplers = ok, "static samplers pre-registered in deterministic order (static-samplers.bin)");
+    }
+}
+
+/// Ensures every static sampler in `samplers` is registered on `device` in the
+/// deterministic canonical order recorded in `static-samplers.bin`, before any
+/// pipeline root signature or pipeline library load references them.
+pub(crate) fn register_static_samplers(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_DESC]) {
+    let lock = static_sampler_reg();
+    {
+        let reg = lock.read().unwrap_or_else(|e| e.into_inner());
+        if reg.preloaded && samplers.iter().all(|s| reg.seen.contains(&static_sampler_key(s))) {
+            return;
+        }
+    }
+    let mut reg = lock.write().unwrap_or_else(|e| e.into_inner());
+    ensure_preloaded(&mut reg, device);
+    let mut dirty = false;
+    for s in samplers {
+        let key = static_sampler_key(s);
+        if reg.seen.contains(&key) {
+            continue;
+        }
+        if let Ok(root) = pin_single_static_sampler(device, key) {
+            reg.roots.push(root);
+            reg.order.push(key);
+            reg.seen.insert(key);
+            dirty = true;
+        }
+    }
+    if dirty && let Some(dir) = DIR.get() {
+        save_static_sampler_keys(dir, &reg.order);
+    }
+}
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            let host = crate::host::host()?;
+            // Pre-register canonical static samplers before opening the library so
+            // loaded static-sampler PSOs resolve the exact same driver sampler slots.
+            register_static_samplers(&host.device, &[]);
+            let device = host.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
@@ -1074,5 +1253,36 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn static_sampler_table_roundtrips_and_pins_on_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let linear = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let point = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let k1 = static_sampler_key(&linear);
+        let k2 = static_sampler_key(&point);
+        assert_ne!(k1, k2);
+        save_static_sampler_keys(dir.path(), &[k1, k2]);
+        assert_eq!(load_static_sampler_keys(&dir.path().join(STATIC_SAMPLERS_FILE)), vec![k1, k2]);
+        if let Some(host) = crate::host::host() {
+            let r1 = pin_single_static_sampler(&host.device, k1).expect("pin linear sampler");
+            let r2 = pin_single_static_sampler(&host.device, k2).expect("pin point sampler");
+            drop((r1, r2));
+        }
     }
 }

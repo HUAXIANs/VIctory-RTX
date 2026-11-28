@@ -535,15 +535,6 @@ pub(crate) struct State {
     /// Cached `(raw_ptr, gpu_va)` for the list's scratch upload buffer so inline
     /// CBV placement avoids redundant `GetGPUVirtualAddress()` COM calls.
     scratch_base: (usize, u64),
-    /// Bitmask of vertex buffer slots modified since they were last bound on
-    /// the host list, the slots already bound on the host list at `host_vb_epoch`,
-    /// and the same for the index buffer.
-    vb_dirty: u32,
-    host_vb_mask: u32,
-    host_vb_epoch: u64,
-    ib_dirty: bool,
-    host_ib_epoch: u64,
-    host_ib_valid: bool,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -1714,13 +1705,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let spread = heap_spread();
     let parts = heap_parts();
+    let initial_burst = kept.passes < 8;
     let changed = host.buffer_changes();
     let changed = if spread {
         let pending = &mut kept.pending;
         pending.extend(changed);
         pending.sort_unstable();
         pending.dedup();
-        let limit = changed_limit();
+        let limit = if initial_burst { changed_limit().max(16384) } else { changed_limit() };
         let take = if limit == 0 { pending.len() } else { pending.len().min(limit) };
         pending.drain(..take).collect()
     } else {
@@ -1730,25 +1722,33 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let all = !spread && (*passes == 0 || *passes % parts == 0);
     let slots = if all {
         ranges.0.clear();
+        *passes += 1;
         host.buffer_slots()
     } else if spread {
-        // The written ones, and this pass's part of the others.
-        let (part, parts_u32) = ((*passes % parts) as u32, parts as u32);
-        ranges.forget_part(part, parts_u32);
-        let mut slots = host.buffer_slots_of(part, parts_u32);
-        slots.extend(changed);
-        let limit = pass_limit();
+        // Mirror newly written slots (`changed`) FIRST so brand-new character
+        // hair, garments, vehicles and world mesh buffers appear on frame 0
+        // instead of starving behind periodic full-heap rechecks. During the
+        // first 8 world-entry passes, allow the full initial descriptor burst
+        // through without splitting across frames.
+        let mut slots = changed;
+        let limit = if initial_burst { pass_limit().max(16384) } else { pass_limit() };
         if limit > 0 && slots.len() > limit {
             let deferred = slots.split_off(limit);
             pending.extend(deferred);
             pending.sort_unstable();
             pending.dedup();
+            slots
+        } else {
+            let (part, parts_u32) = ((*passes % parts) as u32, parts as u32);
+            ranges.forget_part(part, parts_u32);
+            slots.extend(host.buffer_slots_of(part, parts_u32));
+            *passes += 1;
+            slots
         }
-        slots
     } else {
+        *passes += 1;
         changed
     };
-    *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1987,7 +1987,6 @@ impl State {
                 if *slot != *v {
                     changed = true;
                     *slot = *v;
-                    self.vb_dirty |= 1u32 << idx;
                 }
             }
         }
@@ -1996,11 +1995,10 @@ impl State {
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         let mut changed = false;
-        for (i, slot) in self.vertex.iter_mut().enumerate().skip(start as usize).take(count as usize) {
+        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             if *slot != VertexView::default() {
                 changed = true;
                 *slot = VertexView::default();
-                self.vb_dirty |= 1u32 << i;
             }
         }
         self.rebound(OTHERS, changed);
@@ -2016,7 +2014,6 @@ impl State {
         if self.index != index {
             self.rebound(OTHERS, true);
             self.index = index;
-            self.ib_dirty = true;
         } else {
             self.rebound(OTHERS, false);
         }
@@ -2176,10 +2173,6 @@ impl State {
         self.given = [Vec::new(), Vec::new()];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.vb_dirty = u32::MAX;
-        self.host_vb_mask = 0;
-        self.ib_dirty = true;
-        self.host_ib_valid = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2459,78 +2452,55 @@ impl State {
         let l = &list.list;
         #[cfg(feature = "diagnostics")]
         let step = LayerStep::begin(list, "vertex and index buffers brought up to date");
-        // Vertex buffers the input layout reads.
-        let epoch = list.epoch();
+        // Vertex buffers the input layout reads: always refresh & bind so dynamic
+        // CPU ring buffers and GPU-skinned vertex streams are never drawn stale.
         if p.slots != 0 {
-            let vb_fresh = self.vb_dirty & p.slots == 0
-                && (self.host_vb_mask & p.slots) == p.slots
-                && self.host_vb_epoch == epoch;
-            if !vb_fresh {
-                let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-                let first = p.slots.trailing_zeros() as usize;
-                let mut count = first;
-                let mut bound = 0u32;
-                let mut mask = p.slots;
-                while mask != 0 {
-                    let slot = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let v = self.vertex[slot];
-                    count = slot + 1;
-                    if v.address == 0 || v.size == 0 {
-                        continue;
-                    }
-                    let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                        continue;
-                    };
-                    #[cfg(feature = "diagnostics")]
-                    crate::host::refresh_kind(1);
-                    shadow.refresh(list, v.address, u64::from(v.size));
-                    views[slot] = D3D12_VERTEX_BUFFER_VIEW {
-                        BufferLocation: shadow.gpu(v.address),
-                        SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                        StrideInBytes: v.stride,
-                    };
-                    bound |= 1u32 << slot;
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let first = p.slots.trailing_zeros() as usize;
+            let mut count = first;
+            let mut mask = p.slots;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let v = self.vertex[slot];
+                count = slot + 1;
+                if v.address == 0 || v.size == 0 {
+                    continue;
                 }
-                // SAFETY: an open list; the views name live host buffers.
-                unsafe {
-                    if count > first {
-                        l.IASetVertexBuffers(first as u32, Some(&views[first..count]));
-                    }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::host::refresh_kind(1);
+                shadow.refresh(list, v.address, u64::from(v.size));
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
+            }
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
+                if count > first {
+                    l.IASetVertexBuffers(first as u32, Some(&views[first..count]));
                 }
-                let high = if count >= 32 { u32::MAX } else { (1u32 << count) - 1 };
-                let low = if first >= 32 { u32::MAX } else { (1u32 << first) - 1 };
-                let overwritten = high & !low;
-                if self.host_vb_epoch != epoch {
-                    self.host_vb_mask = bound;
-                    self.host_vb_epoch = epoch;
-                } else {
-                    self.host_vb_mask = (self.host_vb_mask & !overwritten) | bound;
-                }
-                self.vb_dirty &= !bound;
             }
         }
         if indexed {
-            if self.ib_dirty || !self.host_ib_valid || self.host_ib_epoch != epoch {
-                let v = self.index;
-                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                    self.host_ib_valid = false;
-                    return false;
-                };
-                #[cfg(feature = "diagnostics")]
-                crate::host::refresh_kind(2);
-                shadow.refresh(list, v.address, u64::from(v.size));
-                let view = D3D12_INDEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                    Format: DXGI_FORMAT(v.format as i32),
-                };
-                // SAFETY: an open list; the view names a live host buffer.
-                unsafe { l.IASetIndexBuffer(Some(&view)) };
-                self.ib_dirty = false;
-                self.host_ib_valid = true;
-                self.host_ib_epoch = epoch;
-            }
+            let v = self.index;
+            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                return false;
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::host::refresh_kind(2);
+            shadow.refresh(list, v.address, u64::from(v.size));
+            let view = D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: shadow.gpu(v.address),
+                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                Format: DXGI_FORMAT(v.format as i32),
+            };
+            // SAFETY: an open list; the view names a live host buffer.
+            unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         #[cfg(feature = "diagnostics")]
         drop(step);
@@ -3545,8 +3515,7 @@ impl State {
                         // (that upload has then run on the card before the bake).
                         let held_already = sync.is_some()
                             && title_fills
-                            && crate::texture::bake_delta_on()
-                            && !crate::texture::ahead::there(resource)
+                            && (crate::texture::bake_delta_on() || crate::texture::ahead::there(resource))
                             && crate::texture::unchanged(resource, first);
                         if held_already {
                             if !settled {
@@ -3557,7 +3526,6 @@ impl State {
                         }
                         if title_fills
                             && !held_already
-                            && !crate::texture::ahead::there(resource)
                             && (sync.is_some() || !crate::texture::unchanged(resource, first))
                         {
                             let was_staged = crate::texture::is_staged(resource);
@@ -3664,6 +3632,12 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
+            // Scan raw CPU descriptor copies into placed heaps and release any
+            // placed-texture SRVs waiting in `COPIED_GRACE` before the bake pass
+            // inspects `TextureQueue`, so brand-new head/skin descriptors are
+            // uploaded and published before `PS_BakeDecorations` executes.
+            #[cfg(windows)]
+            crate::descriptor::sync_heaps_for_bake();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
             let gpu = crate::host::host();
             if bake_slot.is_none()
@@ -3706,6 +3680,9 @@ impl State {
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
                 }
+                // Catch any deferred flips or ahead-queue uploads queued by
+                // concurrent `VICTORY_THIN=1` recording threads during the pass.
+                self.flush_for_bake(bake_list, host, Some(&mut sync));
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
                     bake_list.close();
@@ -4135,7 +4112,10 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            // One-shot character decoration bakes (`required || baking`) must never
+            // be refused by the soft VRAM room ceiling: missing source skin/face
+            // textures get permanently baked black for the entire scene.
+            if !room && !required && !baking {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
@@ -5728,7 +5708,6 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         ts.lap(6);
-        crate::host::flush_retired_tls();
         made
     }
 
@@ -6218,8 +6197,6 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
-            self.vb_dirty |= 1u32 << slot;
-            self.host_vb_mask &= !(1u32 << slot);
         }
         true
     }

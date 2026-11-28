@@ -665,7 +665,11 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        // When `host-pipelines.bin` is loaded from disk, cached pipelines load in
+        // milliseconds rather than multi-second cold compiles; never throttle them
+        // behind `slow-pipelines.txt` or the opening cutscene drops buildings/hair.
+        let warm_library = super::library::BLOB.load(Ordering::Relaxed) > 0;
+        self.push_as(p, priority, !warm_library && slow_limit() != usize::MAX && super::library::slow(&p.key))
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {

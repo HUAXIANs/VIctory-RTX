@@ -359,6 +359,36 @@ impl Drop for SyncedHeaps {
     }
 }
 
+/// Runs a serialized heap-sync scan and flushes newly copied placed-texture
+/// descriptors out of the `COPIED_GRACE` delay queue so a one-shot decoration
+/// bake immediately discovers and uploads every freshly placed source texture.
+#[cfg(windows)]
+pub(crate) fn sync_heaps_for_bake() {
+    if !sync_on() {
+        return;
+    }
+    drop(begin_sync_heaps());
+    let frame = crate::frame::current();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, _end, at) in heaps.iter() {
+        // SAFETY: registered heaps stay live while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+            continue;
+        };
+        let step = u64::from(step);
+        let pending = host.copied_flush_placed_for_bake(frame, start, step);
+        for index in pending {
+            host.mirror(index, start + u64::from(index) * step, false);
+        }
+    }
+    drop(heaps);
+    make_waiting();
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.

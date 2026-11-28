@@ -91,21 +91,23 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: [Mutex<()>; Self::LOCKS],
+    locks: Box<[Mutex<()>]>,
 }
 
 impl Made {
-    const LOCKS: usize = 512;
+    const LOCKS: usize = 1 << 14;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        let locks = (0..Self::LOCKS).map(|_| Mutex::new(())).collect::<Vec<_>>().into_boxed_slice();
+        Made { keys, locks }
     }
 
-    /// The lock slot `index` is made under. Neighbours have different ones.
+    /// The lock slot `index` is made under. Fibonacci hash spreads stride-aligned slots.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        let bucket = (index.wrapping_mul(0x9E37_79B1) >> 18) as usize;
+        self.locks[bucket].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -2365,7 +2367,11 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.queue().writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        let short = !SHORT.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty();
+        (
+            writes,
+            noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN) || noted(&MARKED) || short,
+        )
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2569,7 +2575,10 @@ impl HostHeap {
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.queue();
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
+        // Do not filter out slots with `mapped == 0`: a placed texture whose
+        // first look found it unmapped sleeps for up to `most` frames, and a
+        // DirectStorage write into its pages right before a one-shot bake must
+        // wake it immediately so `heap_textures` uploads its real texels.
         for &slot in &slots {
             textures.changed(slot, frame, frame);
         }
@@ -3954,6 +3963,34 @@ impl HostHeap {
     /// the draw that may read them through a table.
     pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+    }
+
+    /// Immediately flushes non-tabled placed texture SRV descriptors out of
+    /// the `COPIED_GRACE` waiting queue so a one-shot decoration bake never
+    /// samples a null slot for a texture descriptor the title just memcpy'd
+    /// into its shader-visible heap.
+    pub(crate) fn copied_flush_placed_for_bake(&self, frame: u64, start: u64, step: u64) -> Vec<u32> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (_, slots) in waiting.iter_mut() {
+            slots.retain(|&index| {
+                if self.copied_tabled(index, frame) {
+                    return true;
+                }
+                let handle = start + u64::from(index) * step;
+                if matches!(super::view(handle), Some(View::Placed(false, _, _))) {
+                    out.push(index);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        waiting.retain(|(_, slots)| !slots.is_empty());
+        drop(waiting);
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// The slots that have waited long enough at `frame`

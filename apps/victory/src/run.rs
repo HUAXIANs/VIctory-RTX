@@ -250,6 +250,20 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    #[cfg(windows)]
+    if execute && let Some(max_dt_ms) = victory_loader::frame_rate::asked_max_dt_ms() {
+        use victory_loader::frame_rate::{MAX_DT_SITES, MAX_DT_SLOT, Patched, apply_max_dt};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { apply_max_dt(image.base(), size, max_dt_ms, MAX_DT_SLOT, &MAX_DT_SITES) };
+        let patched = done.iter().filter(|d| **d == Patched::Done).count();
+        println!(
+            "max dt: {max_dt_ms:.1} ms ({:.4} s, {:.1} FPS floor; {patched} of {} timer clamps patched -> +{MAX_DT_SLOT:#x})",
+            max_dt_ms / 1000.0,
+            1000.0 / max_dt_ms,
+            MAX_DT_SITES.len()
+        );
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
