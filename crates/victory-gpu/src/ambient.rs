@@ -399,14 +399,20 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float geom_indoor = saturate((near_share - 0.72) / 0.16) * saturate((0.18 - sky_share) / 0.12);
     float indoor = max(geom_indoor, saturate((0.55 - room) / 0.35));
     float far = float(at.z) / float(d);
+    float room_clamped = min(room, 1.5);
     float outdoor_cap = air * lerp(room, seen_luma, far) * (0.20 + 0.80 * far);
-    float indoor_cap = (room * 0.025 + 0.0002) * (0.15 + 0.85 * far * far);
+    float indoor_cap = (room_clamped * 0.008 + 0.0001) * (0.10 + 0.90 * far * far);
     float cap = lerp(outdoor_cap, indoor_cap, indoor);
     float has = dot(c, LUMA);
     if (indoor > 0.01 && has > 1e-6) {
-        float3 room_tint = room > 1e-4 ? (room_col / room) : float3(1.0, 0.98, 0.95);
-        room_tint = lerp(float3(1.0, 1.0, 1.0), clamp(room_tint, 0.4, 1.6), 0.5);
-        c = lerp(c, room_tint * has, indoor * 0.92);
+        float3 neutral = float3(1.0, 0.98, 0.95);
+        float3 room_tint = room > 1e-4 ? (room_col / room) : neutral;
+        // Never allow leaked blue sky tint to turn indoor volumetric air electric blue.
+        if (room_tint.b > max(room_tint.r, room_tint.g) * 1.15) {
+            room_tint = neutral;
+        }
+        room_tint = lerp(neutral, clamp(room_tint, 0.7, 1.3), 0.35);
+        c = lerp(c, room_tint * has, indoor * 0.95);
         has = dot(c, LUMA);
     }
     if (has > cap && has > 1e-6) {
@@ -472,24 +478,38 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         was *= 32.0 / has;
         has = 32.0;
     }
+    float3 room_col = max(cells[CELLS].rgb, 0.0);
+    float room = dot(room_col, LUMA);
+    float near_hits = 0.0;
+    float sky_hits = 0.0;
+    for (uint sy = 0; sy < 4; sy++) {
+        for (uint sx = 0; sx < 4; sx++) {
+            float cz = cells[CELLS + 1 + (sy * 9 + 4) * CX + (sx * 16 + 8)].z;
+            near_hits += (cz > 0.0 && cz < 45.0) ? 1.0 : 0.0;
+            sky_hits += (cz >= 300.0) ? 1.0 : 0.0;
+        }
+    }
+    float geom_indoor = saturate((near_hits / 16.0 - 0.72) / 0.16) * saturate((0.18 - sky_hits / 16.0) / 0.12);
+    float indoor = max(geom_indoor, saturate((0.55 - room) / 0.20));
+    // Indoors with BVH off, neutralize blue skybox tint and bound eye/mirror/tile
+    // specular reflections to natural room HDR range so lamps or leaked skybox
+    // radiance never produce glowing white-blue eyes.
+    if (geom_indoor > 0.01) {
+        float max_rg = max(found.r, found.g);
+        if (found.b > max_rg * 1.25) {
+            found.b = lerp(found.b, max_rg * 1.15, geom_indoor);
+        }
+        float refl_cap = min(room, 0.65) * 0.75 + 0.04;
+        float fl = dot(found, LUMA);
+        if (fl > refl_cap && fl > 1e-6) {
+            found *= lerp(1.0, refl_cap / fl, geom_indoor);
+        }
+    }
     if (once > 0.5) {
-        // Transparent layer (`MISS_ALPHA`, glasses/windows/doorframes/water foam):
+        // Transparent layer (`MISS_ALPHA`, glasses/windows/corneas/water foam):
         // indoors cleanly replace leaked outdoor sky and firefly sparkles with soft
         // room light; outdoors over sunlit water keep bounded reflections bright.
-        float3 room_col = max(cells[CELLS].rgb, 0.0);
-        float room = dot(room_col, LUMA);
-        float near_hits = 0.0;
-        float sky_hits = 0.0;
-        for (uint sy = 0; sy < 4; sy++) {
-            for (uint sx = 0; sx < 4; sx++) {
-                float cz = cells[CELLS + 1 + (sy * 9 + 4) * CX + (sx * 16 + 8)].z;
-                near_hits += (cz > 0.0 && cz < 45.0) ? 1.0 : 0.0;
-                sky_hits += (cz >= 300.0) ? 1.0 : 0.0;
-            }
-        }
-        float geom_indoor = saturate((near_hits / 16.0 - 0.72) / 0.16) * saturate((0.18 - sky_hits / 16.0) / 0.12);
-        float indoor = max(geom_indoor, saturate((0.55 - room) / 0.20));
-        float limit = max(room * 2.0, 0.25);
+        float limit = lerp(max(min(room, 1.5) * 1.6, 0.20), min(room, 0.65) * 0.75 + 0.04, geom_indoor);
         float overbright = saturate((has - limit) / max(limit, 0.1));
         if (has > limit && has > 1e-6) {
             was *= limit / has;
@@ -499,12 +519,19 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
             reflected[at.xy] = was;
             return;
         }
-        float3 safe = lerp(found, room_col * level, 0.5);
+        float3 rc = min(room_col, lerp(1.5, 0.65, geom_indoor));
+        if (geom_indoor > 0.01) {
+            float rc_rg = max(rc.r, rc.g);
+            if (rc.b > rc_rg * 1.25) {
+                rc.b = lerp(rc.b, rc_rg * 1.15, geom_indoor);
+            }
+        }
+        float3 safe = lerp(found, rc * level, 0.5);
         reflected[at.xy] = lerp(was, safe, blend);
         return;
     }
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    reflected[at.xy] = lerp(found, was, constant * (1.0 - geom_indoor));
 }
 #endif
 
@@ -608,12 +635,38 @@ void raise(uint3 at : SV_DispatchThreadID) {
         has = 0.0;
     }
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
+    // outdoors, not the blocks of other memory or unoccluded blue skybox
+    // radiance leaking into closed indoor rooms (bathrooms/wardrobes/interiors).
+    float near_hits = 0.0;
+    float sky_hits = 0.0;
+    for (uint sy = 0; sy < 4; sy++) {
+        for (uint sx = 0; sx < 4; sx++) {
+            float cz = cells[CELLS + 1 + (sy * 9 + 4) * CX + (sx * 16 + 8)].z;
+            near_hits += (cz > 0.0 && cz < 45.0) ? 1.0 : 0.0;
+            sky_hits += (cz >= 300.0) ? 1.0 : 0.0;
+        }
+    }
+    float geom_indoor = saturate((near_hits / 16.0 - 0.72) / 0.16) * saturate((0.18 - sky_hits / 16.0) / 0.12);
+    // Bound indoor diffuse GI and suppress leaked blue sky tint so bright closed
+    // rooms stay warm and never run away in a multi-frame blue feedback loop,
+    // while keeping shaded outdoor alcoves/walls naturally lit.
+    if (geom_indoor > 0.01) {
+        float max_rg = max(found.r, found.g);
+        if (found.b > max_rg * 1.25) {
+            found.b = lerp(found.b, max_rg * 1.15, geom_indoor);
+        }
+        float fl = dot(found, LUMA);
+        float in_cap = 2.0 * open + 0.05;
+        if (fl > in_cap && fl > 1e-6) {
+            found *= lerp(1.0, in_cap / fl, geom_indoor);
+        }
+    }
     float top = max(dot(found, LUMA) * most, 1e-6);
     was *= min(1.0, top / max(has, 1e-6));
     float3 hue_was = was / max(dot(was, LUMA), 1e-6);
     float3 hue_now = found / max(dot(found, LUMA), 1e-6);
     was *= saturate((2.0 - length(hue_was - hue_now)) / 0.8);
+    was *= (1.0 - geom_indoor);
     float3 now = max(was, found);
     light[p] = pack(now);
     if (once > 0.0) {

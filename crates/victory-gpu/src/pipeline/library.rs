@@ -288,10 +288,13 @@ impl Drop for StaticSamplers {
     }
 }
 
-/// `VICTORY_SAMPLERS_MADE=1`: see [`with_static_samplers`].
+/// `VICTORY_SAMPLERS_MADE` (default on; `=0` to load static-sampler PSOs from
+/// the pipeline library): see [`with_static_samplers`]. Kept on by default so
+/// NVIDIA's driver static-sampler slot ordering never shifts shadow-comparison
+/// samplers across launches (which caused 16x16 blocky shadow tiles).
 fn samplers_made() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_none_or(|v| v != "0"))
 }
 
 /// Pipelines with static samplers: loaded from the library (each one may read
@@ -497,17 +500,18 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
-/// Ordered table of unique static sampler states (`[u32; 10]` each) registered
-/// on this device so NVIDIA's internal static-sampler TSC indices match across
-/// launches and cached static-sampler pipelines load without sampler mixups.
+/// Ordered table of unique static sampler descriptors (`[u32; 13]` each,
+/// including register, space, and visibility) registered on this device so
+/// NVIDIA's internal static-sampler TSC indices match across launches and the
+/// driver disk cache hits cleanly when `VICTORY_SAMPLERS_MADE=1`.
 const STATIC_SAMPLERS_FILE: &str = "static-samplers.bin";
-const STATIC_SAMPLERS_MAGIC: &[u8; 8] = b"VSSM\x01\x00\x00\x00";
+const STATIC_SAMPLERS_MAGIC: &[u8; 8] = b"VSSM\x02\x00\x00\x00";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
-/// Canonical 40-byte state key for a static sampler (excludes register, space,
-/// and shader visibility, which do not affect hardware sampler state).
-pub(crate) type StaticSamplerKey = [u32; 10];
+/// Full 52-byte descriptor key for a static sampler (matches `fxceless 9e90746`
+/// including register, space, and shader visibility).
+pub(crate) type StaticSamplerKey = [u32; 13];
 
 pub(crate) fn static_sampler_key(s: &D3D12_STATIC_SAMPLER_DESC) -> StaticSamplerKey {
     [
@@ -521,6 +525,9 @@ pub(crate) fn static_sampler_key(s: &D3D12_STATIC_SAMPLER_DESC) -> StaticSampler
         s.BorderColor.0 as u32,
         s.MinLOD.to_bits(),
         s.MaxLOD.to_bits(),
+        s.ShaderRegister,
+        s.RegisterSpace,
+        s.ShaderVisibility.0 as u32,
     ]
 }
 
@@ -536,9 +543,9 @@ fn desc_from_key(k: StaticSamplerKey) -> D3D12_STATIC_SAMPLER_DESC {
         BorderColor: D3D12_STATIC_BORDER_COLOR(k[7] as i32),
         MinLOD: f32::from_bits(k[8]),
         MaxLOD: f32::from_bits(k[9]),
-        ShaderRegister: 0,
-        RegisterSpace: victory_shader::emit::SAMPLER_SPACE,
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ShaderRegister: k[10],
+        RegisterSpace: k[11],
+        ShaderVisibility: D3D12_SHADER_VISIBILITY(k[12] as i32),
     }
 }
 
@@ -596,18 +603,18 @@ fn load_static_sampler_keys(path: &std::path::Path) -> Vec<StaticSamplerKey> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
-    if bytes.len() < 8 || &bytes[..8] != STATIC_SAMPLERS_MAGIC || !(bytes.len() - 8).is_multiple_of(40) {
+    if bytes.len() < 8 || &bytes[..8] != STATIC_SAMPLERS_MAGIC || !(bytes.len() - 8).is_multiple_of(52) {
         return Vec::new();
     }
     bytes[8..]
-        .chunks_exact(40)
+        .chunks_exact(52)
         .map(|chunk| std::array::from_fn(|i| u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap())))
         .collect()
 }
 
 fn save_static_sampler_keys(dir: &std::path::Path, order: &[StaticSamplerKey]) {
     let _ = std::fs::create_dir_all(dir);
-    let mut out = Vec::with_capacity(8 + order.len() * 40);
+    let mut out = Vec::with_capacity(8 + order.len() * 52);
     out.extend_from_slice(STATIC_SAMPLERS_MAGIC);
     for key in order {
         for word in key {
