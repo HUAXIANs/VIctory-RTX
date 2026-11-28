@@ -490,6 +490,31 @@ pub(crate) fn twin_plane_resource<'a>(
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
+/// Shared scratch buffers for depth-stencil twin copies, one per power-of-two
+/// size class (upstream #2162): avoids allocating a dedicated VRAM copy buffer
+/// for each of the 35+ depth twins. Safe because every twin copy starts in
+/// `COMMON` and returns the buffer to `COMMON` on the single direct queue.
+#[cfg(windows)]
+fn shared_twin_scratch(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    struct Pool(Vec<(u64, ID3D12Resource)>);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Pool {}
+    static SCRATCH: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool(Vec::new()));
+    let class = size.max(1 << 16).next_power_of_two();
+    let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, buffer)) = pool.0.iter().find(|(c, _)| *c == class) {
+        return Some(buffer.clone());
+    }
+    let buffer = host.uav_buffer(class)?;
+    crate::host::name(&buffer, || format!("depth twin shared scratch {class:#x}"));
+    pool.0.push((class, buffer.clone()));
+    Some(buffer)
+}
+
 /// The colour twin for a texture described by `desc` whose host copy is
 /// `depth`, if the title asks for depth and unordered access both and the
 /// host can copy between the two: the same size, mips and slices in the
@@ -591,7 +616,7 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(bytes) else {
+        let Some(buffer) = shared_twin_scratch(host, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -1785,7 +1810,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // Only permanently mark `refused` under healthy VRAM headroom;
+            // never permanently kill a texture on a transient memory/OOM dip.
+            if room_lately() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -2346,6 +2375,28 @@ pub(crate) fn let_go_idle() {
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     let by_room = most != u64::MAX;
+    // Bounded pressured sweep: eliminates 850+ ms full-table eviction spikes
+    // over 100k+ resident bound-slot textures while preserving occupancy order.
+    const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 2_000;
+    const PRESSURE_SWEEP_WINDOW: usize = 16_384;
+    const PRESSURE_MAX_LOCK_CHECKS: usize = 2_048;
+    const MIN_PRESSURE_SWEEP_PROGRESS_BYTES: u64 = 4 << 20;
+    static PRESSURE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static PRESSURE_STREAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static LAST_EMPTY_PRESSURE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_EMPTY_IDLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+    let now_sweep = crate::host::now_ms();
+    if by_room {
+        let last_empty = LAST_EMPTY_PRESSURE_MS.load(Relaxed);
+        let last_idle = LAST_EMPTY_IDLE_MS.load(Relaxed);
+        if last_empty != 0
+            && idle_ms >= last_idle
+            && now_sweep < last_empty.saturating_add(EMPTY_PRESSURE_SWEEP_COOLDOWN_MS)
+        {
+            return;
+        }
+    }
     // (coder K, K2, `VICTORY_GPU_ONLY=1`) Copies of levels the title freed: dead until the address holds a new
     // level of the same description (used again: re-filled in place) or they time out; under room pressure
     // they are the first the room rule takes.
@@ -2354,13 +2405,20 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, freed_bytes, None);
     let all = textures();
-    // With a limit, the longest idle first.
+    let full_len = all.len();
+    // With a limit, scan a bounded rolling window (`PRESSURE_SWEEP_WINDOW`),
+    // sorting longest-idle / sparsest-block first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
+    let mut pressure_scanned = 0usize;
     // (`VICTORY_HEAP_PACK=1`) The blocks' occupancy, for the order.
     let occupancy = (most != u64::MAX && crate::pool::heap_pack().1).then(crate::pool::Occupancy::now);
     if most != u64::MAX {
+        let pfrom = PRESSURE_FROM.load(Relaxed);
+        let mut last_at = 0usize;
         let mut ranked: Vec<(u64, u64, usize)> = Vec::new();
-        for &at in all.iter() {
+        for &at in all.range(pfrom..).take(PRESSURE_SWEEP_WINDOW) {
+            pressure_scanned += 1;
+            last_at = at;
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -2377,6 +2435,7 @@ pub(crate) fn let_go_idle() {
                 }
             }
         }
+        PRESSURE_FROM.store(if pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
         if occupancy.is_some() {
             ranked.sort_unstable();
             by_age = ranked.into_iter().map(|(_, used, at)| (used, at)).collect();
@@ -2400,24 +2459,31 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut lock_checks = 0usize;
     let began = std::time::Instant::now();
     // (coder K2) Lets `at`'s host copy go if it is idle and held by nothing else: its bytes.
     let let_go = |at: usize, r: &Resource, by: GoneBy| -> Option<u64> {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
-            } else {
+            if made.is_none() {
+                r.host.used.store(0, Relaxed);
                 None
+            } else {
+                let idle = made.as_ref().is_some_and(|(host, _)| {
+                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                });
+                if idle {
+                    // Under the lock: the next use must not find the staging
+                    // state of the texture let go (it says "uploaded").
+                    crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
+                    made.take()
+                } else {
+                    None
+                }
             }
         };
         let (host, _) = gone?;
@@ -2443,7 +2509,7 @@ pub(crate) fn let_go_idle() {
     // order (least recently used first): taken only when the others did not make the room.
     let mut last: Vec<usize> = Vec::new();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
+        if bytes >= most || (by_room && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
             break;
         }
         looked += 1;
@@ -2458,6 +2524,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        lock_checks += 1;
         // Under the rule (asked only where it decides something: holding, or counting the room rule's).
         let ruled = (hold || by_room)
             && crate::pagekinds::lifetime_on()
@@ -2515,6 +2582,19 @@ pub(crate) fn let_go_idle() {
     }
     if by_room {
         ROOM_LET_GO[2].fetch_add(1, Relaxed);
+        if bytes >= most || bytes >= MIN_PRESSURE_SWEEP_PROGRESS_BYTES {
+            PRESSURE_STREAK.store(0, Relaxed);
+            LAST_EMPTY_PRESSURE_MS.store(0, Relaxed);
+        } else {
+            let next = PRESSURE_STREAK.load(Relaxed).saturating_add(pressure_scanned.max(1));
+            if full_len == 0 || next >= full_len {
+                PRESSURE_STREAK.store(0, Relaxed);
+                LAST_EMPTY_PRESSURE_MS.store(crate::host::now_ms(), Relaxed);
+                LAST_EMPTY_IDLE_MS.store(idle_ms, Relaxed);
+            } else {
+                PRESSURE_STREAK.store(next, Relaxed);
+            }
+        }
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);

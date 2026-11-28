@@ -182,7 +182,43 @@ enum Console {
     SeriesS,
 }
 
+/// Declare Per-Monitor DPI Awareness V2 before any window or DXGI call so
+/// high-DPI displays (e.g. 2560x1600 at 150% Windows scaling) present the
+/// swapchain 1:1 in physical pixels instead of shrinking the window and
+/// bilinear-upscaling it through DWM.
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+    const PER_MONITOR_AWARE_V2: isize = -4;
+    // SAFETY: standard Win32 user32 DPI-awareness calls before any HWND exists.
+    unsafe {
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            return;
+        }
+        let set_ctx = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+        if !set_ctx.is_null() {
+            let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(set_ctx);
+            if f(PER_MONITOR_AWARE_V2) != 0 {
+                return;
+            }
+        }
+        let set_aware = GetProcAddress(user32, c"SetProcessDPIAware".as_ptr().cast());
+        if !set_aware.is_null() {
+            let f: unsafe extern "system" fn() -> i32 = std::mem::transmute(set_aware);
+            let _ = f();
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    enable_dpi_awareness();
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

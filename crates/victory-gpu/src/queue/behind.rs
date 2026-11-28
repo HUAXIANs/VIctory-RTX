@@ -389,7 +389,11 @@ impl<W: Work> Lane<W> {
             let next = {
                 let mut state = self.lock();
                 let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
+                match at {
+                    Some(at) if state.items[at].what.shows() => None,
+                    Some(at) => state.items.remove(at).map(|e| (at, e)),
+                    None => None,
+                }
             };
             let Some((at, next)) = next else {
                 break;

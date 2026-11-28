@@ -268,6 +268,10 @@ impl Pool {
     }
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
+        Pool::with_priority(name, threads, true)
+    }
+
+    fn with_priority(name: &'static str, threads: usize, raised: bool) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
@@ -283,14 +287,14 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
-                pool.help()
+                pool.help(raised)
             });
         }
         pool
     }
 
-    fn help(&self) {
-        let mut priority = crate::cores::Priority::new();
+    fn help(&self, raised: bool) {
+        let mut priority = raised.then(crate::cores::Priority::new);
         let mut state = self.state();
         loop {
             let Some((work, i)) = take(&mut state) else {
@@ -303,7 +307,9 @@ impl Pool {
             // SAFETY: counted in `running`, so `each` has not returned.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
             working.end();
-            priority.keep();
+            if let Some(p) = &mut priority {
+                p.keep();
+            }
             state = self.state();
             state.running -= 1;
             state.panicked |= ran.is_err();
@@ -401,7 +407,7 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(default_threads);
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
+            Pool::with_priority(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16), records)
         })
         .each(count, f);
 }

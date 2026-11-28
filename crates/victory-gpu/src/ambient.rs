@@ -310,28 +310,46 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 s_pos[32];
+groupshared float3 s_col[32];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
-    float r2 = 0.25 + 0.0025 * p.z * p.z;
+[numthreads(8, 4, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+    bool active = at.x < PX && at.y < PY;
+    float3 p = 0;
+    float r2 = 0.25;
+    if (active) {
+        float2 size = float2(width, height);
+        p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+        r2 = 0.25 + 0.0025 * p.z * p.z;
+    }
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 32) {
+        uint idx = base + tid;
+        s_pos[tid] = cells[CELLS + 1 + idx];
+        s_col[tid] = cells[idx].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) {
+            [unroll]
+            for (uint k = 0; k < 32; k++) {
+                float4 c = s_pos[k];
+                float3 L = s_col[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!active) return;
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -415,6 +433,20 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
+    if (once > 0.5) {
+        // Transparent layer (`MISS_ALPHA`, glasses/windows/water foam): indoors
+        // replace leaked outdoor sky/trees with soft room light; outdoors over
+        // sunlit water keep the title's reflection so foam/wakes stay bright.
+        float room = dot(cells[CELLS].rgb, LUMA);
+        float indoor = saturate((0.45 - room) / 0.25);
+        float limit = max(room * 2.5, 0.35);
+        float overbright = saturate((has - limit) / limit);
+        float blend = max(indoor, overbright);
+        if (blend <= 0.001) return;
+        float3 safe = lerp(found, cells[CELLS].rgb * level, 0.5);
+        reflected[at.xy] = lerp(was, safe, blend);
+        return;
+    }
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
@@ -616,6 +648,9 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// For [`Role::Miss`]: transparent (`MISS_ALPHA`) pass gated for interiors
+    /// so dark rooms replace leaked outdoor sky without darkening sunlit water.
+    pub(crate) alpha_indoor: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -754,7 +789,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[11] = if role == Role::Miss {
+        if views.alpha_indoor { 1.0f32 } else { 0.0 }
+    } else if once() {
+        1.0f32
+    } else {
+        0.0
+    }
+    .to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -782,15 +824,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, 20, 23, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
+                // Wave32 groupshared gather keeps per-pass refresh fast without
+                // cross-thread recording races under VICTORY_THIN.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.gather, 20, 23, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

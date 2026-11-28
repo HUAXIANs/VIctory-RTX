@@ -22,7 +22,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,10 +40,14 @@ pub(crate) struct Pending {
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
+    /// First 16 bytes of the BLAKE3 key (avoids hex-decoding in `known::note`).
+    key_bytes: [u8; 16],
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
+    /// A compute pipeline (given dedicated priority queue & compute wait budget).
+    compute: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
@@ -141,8 +145,10 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
     None
 }
 
-/// Confirmed first-scene producers. Prepare these at creation even on a cold
-/// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+/// Confirmed first-scene producers and final swapchain/UI composites. Prepare
+/// these at creation even on a cold cache so cutscene lighting, tiling, bakes,
+/// and the present blit (`PS_CopyDithering`) never miss their first frame or
+/// leave stacked subtitles on an un-overwritten black backbuffer.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         matches!(
@@ -153,6 +159,16 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
+                // Present / dithering composite, UI composite, blit and vignette post-passes
+                // (observed on Xbox Series 1.0.2.1; b30b0ce52e51bc0c has a static sampler so
+                // VICTORY_SAMPLERS_MADE=1 rebuilds it each launch).
+                | "b30b0ce52e51bc0c"
+                | "89f4093036398691"
+                | "0602c2384acbb3b2"
+                | "a78d088fa55aa495"
+                | "edc1cad8ffb79bc9"
+                | "43b4c00d725ac9c7"
+                | "5510a9fd27ceb4b1"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
@@ -163,18 +179,33 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+struct HashFmt<'a>(&'a mut blake3::Hasher);
+
+impl std::fmt::Write for HashFmt<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let mut key = blake3::Hasher::new();
+        let mut hasher = blake3::Hasher::new();
         for s in &shaders {
-            key.update(s.stage.as_bytes());
-            key.update(s.hash.as_bytes());
+            hasher.update(s.stage.as_bytes());
+            hasher.update(s.hash.as_bytes());
         }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        if let Some(g) = &graphics {
+            g.write_description(&mut HashFmt(&mut hasher));
+        }
+        let digest = hasher.finalize();
+        let mut key_bytes = [0u8; 16];
+        key_bytes.copy_from_slice(&digest.as_bytes()[..16]);
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
+        let compute = graphics.is_none() && !shaders.is_empty();
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
         Pending {
@@ -185,6 +216,7 @@ impl Pending {
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
             screen,
+            compute,
             scene_input,
             left_out,
             shaders,
@@ -192,7 +224,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key: digest.to_hex()[..32].to_owned(),
+            key_bytes,
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             label: OnceLock::new(),
@@ -218,8 +251,18 @@ impl Pending {
             .clone()
     }
 
-    pub(super) fn key(&self) -> &str {
-        &self.key
+    pub(super) fn key_bytes(&self) -> [u8; 16] {
+        self.key_bytes
+    }
+
+    pub(super) fn is_left_out(&self) -> bool {
+        self.left_out.is_some()
+    }
+
+    /// Marks this pipeline as permanently unavailable without waking any worker.
+    pub(super) fn mark_failed(&self) {
+        self.queue_state.store(MAKING, Ordering::Relaxed);
+        let _ = self.made.set(None);
     }
 
     fn make(&self) {
@@ -235,9 +278,12 @@ impl Pending {
             MADE_RECENT.fetch_add(1, Ordering::Relaxed);
             made
         });
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if WAITERS.load(Ordering::Relaxed) > 0 {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
     }
 }
 
@@ -282,6 +328,9 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Number of threads currently waiting in [`wait`]; avoids taking `DONE`'s
+/// mutex when early-started pipelines finish with nobody waiting.
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -302,6 +351,35 @@ fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Compute pipeline wait budget (`VICTORY_COMPUTE_WAIT_MS`, default 5 s; 0: like regular).
+/// Ensures once-only compute bakes, lighting/tile/DOF passes, and head blend-shape passes
+/// compile cleanly without black-tile dropouts on cutscene/world start.
+fn compute_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(5_000);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Per-frame compute wait cap once world startup has completed
+/// (`VICTORY_COMPUTE_LATE_WAIT_MS`, default 400 ms; 0 = full `compute_budget`).
+/// Startup frames (`frame < 180`), `scene_input` producers, and the head blend-shape
+/// shader (`61e54e90adccaf6a`) always keep the full `VICTORY_COMPUTE_WAIT_MS` budget.
+fn compute_late_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_LATE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(400);
         Duration::from_millis(millis)
     })
 }
@@ -366,11 +444,19 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
     p
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
+/// Resolution state of a pending host pipeline, so callers can populate a
+/// lock-free positive or negative cache once resolved.
+pub(crate) enum ReadyState<'a> {
+    Ready(&'a HostPipeline),
+    Failed,
+    Pending,
+}
+
+/// The host pipeline state if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready_state(p: &Arc<Pending>) -> ReadyState<'_> {
     if p.left_out.is_some() {
-        return None;
+        return ReadyState::Failed;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
@@ -381,7 +467,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    match p.made.get() {
+        Some(Some(hp)) => ReadyState::Ready(hp),
+        Some(None) => ReadyState::Failed,
+        None => ReadyState::Pending,
+    }
+}
+
+/// The host pipeline if it is made (or is made within the frame's budget);
+/// queues it on first use.
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    match ready_state(p) {
+        ReadyState::Ready(hp) => Some(hp),
+        ReadyState::Failed | ReadyState::Pending => None,
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -422,16 +521,35 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let compute = p.compute && !compute_budget().is_zero();
+    let screen = !compute && p.screen && screens_first();
+    let critical_compute = compute
+        && (frame < 180
+            || p.scene_input
+            || p.shaders.iter().any(|s| s.hash == "61e54e90adccaf6a"));
+    let (bucket, budget, shared) = if compute {
+        let b = if critical_compute {
+            compute_budget()
+        } else {
+            let late = compute_late_budget();
+            if late.is_zero() {
+                compute_budget()
+            } else {
+                compute_budget().min(late)
+            }
+        };
+        (2usize, b, !critical_compute && shared_budget())
+    } else if screen {
+        (1usize, screen_budget(), shared_budget())
+    } else {
+        (0usize, wait_budget(), shared_budget())
+    };
     if budget.is_zero() {
         return;
     }
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
-    let shared = shared_budget();
+    // The frame the budget belongs to, and what was waited of it (regular, screen, compute).
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[bucket];
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -448,6 +566,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     let started = Instant::now();
     let (lock, done) = &DONE;
+    WAITERS.fetch_add(1, Ordering::SeqCst);
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -457,6 +576,7 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    WAITERS.fetch_sub(1, Ordering::AcqRel);
     let waited = started.elapsed().min(left);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -510,8 +630,11 @@ fn slow_limit() -> usize {
 }
 
 struct Queue {
-    /// Requested passes over the screen: before all others, and the only ones
-    /// [`SCREEN_WORKERS`] take.
+    /// Requested compute pipelines: highest priority so compute dispatches
+    /// never stall behind graphics screen passes or early prewarm work.
+    compute: VecDeque<Arc<Pending>>,
+    /// Requested passes over the screen: before regular graphics, and taken by
+    /// [`SCREEN_WORKERS`] alongside [`Queue::compute`].
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
@@ -530,6 +653,7 @@ impl Queue {
         Self {
             #[cfg(feature = "diagnostics")]
             all: Vec::new(),
+            compute: VecDeque::new(),
             screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
@@ -550,7 +674,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && p.compute && !compute_budget().is_zero() {
+            self.compute.push_back(p.clone());
+        } else if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -562,15 +688,23 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+    fn pop(&mut self, screens_only: bool, slow_limit: usize, idle_slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = self.compute.pop_front().or_else(|| self.screen.pop_front());
         if p.is_none() && !screens_only {
             p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
+            // When no requested or fast early pipelines remain (e.g. during the
+            // loading screen), use idle workers up to `idle_slow_limit` instead
+            // of leaving 75% of workers asleep behind stale slow-list entries.
+            let cap = if self.requested.is_empty() && self.early.is_empty() {
+                idle_slow_limit.max(slow_limit)
+            } else {
+                slow_limit
+            };
+            if p.is_none() && self.slow_now < cap {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
@@ -585,7 +719,9 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
+/// Separate condvars for general workers vs compute/screen-only workers.
+static AVAILABLE_ANY: Condvar = Condvar::new();
+static AVAILABLE_SCREEN: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -599,6 +735,8 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    let is_screen = priority == REQUESTED
+        && ((p.compute && !compute_budget().is_zero()) || (p.screen && screens_first()));
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
@@ -609,22 +747,31 @@ fn start(p: &Arc<Pending>, priority: u8) {
                 queue.all.push(p.clone());
             }
         }
-        // (One woken could be a worker that takes passes over the screen
-        // alone: it would leave the pipeline to nobody.)
-        AVAILABLE.notify_all();
+        if is_screen {
+            AVAILABLE_SCREEN.notify_one();
+            AVAILABLE_ANY.notify_one();
+        } else {
+            AVAILABLE_ANY.notify_one();
+        }
     }
 }
 
-/// Workers that make passes over the screen alone, besides the others.
-const SCREEN_WORKERS: usize = 2;
+/// Workers that make requested compute and screen passes alone, besides the
+/// general workers (idle at 0% CPU when empty; parallelize bursts immediately).
+const SCREEN_WORKERS: usize = 4;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool, total_workers: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = slow_limit();
+    // Leave 2 general workers free for immediate requested bursts (in addition
+    // to SCREEN_WORKERS) while draining the slow queue during loading.
+    let idle_limit = total_workers.saturating_sub(2).max(limit);
+    let cond = if screens_only { &AVAILABLE_SCREEN } else { &AVAILABLE_ANY };
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop(screens_only, limit, idle_limit) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = cond.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -656,7 +803,11 @@ fn workers() -> bool {
             crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let screens = if screens_first() || !compute_budget().is_zero() {
+            SCREEN_WORKERS
+        } else {
+            0
+        };
         WORKERS.store((workers + screens) as u64, Ordering::Relaxed);
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -674,7 +825,7 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                     loop {
-                        let p = next(screens_only);
+                        let p = next(screens_only, workers);
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         // (Fox P) A creation that panics (translator or
                         // driver wrapper) would end this worker and leave the
@@ -685,15 +836,18 @@ fn workers() -> bool {
                             FAILED.fetch_add(1, Ordering::Relaxed);
                             tracing::error!(shaders = ?p.shaders, "a host pipeline's creation panicked: it goes without one");
                             let _ = p.made.set(None);
-                            let (lock, done) = &DONE;
-                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            done.notify_all();
+                            std::sync::atomic::fence(Ordering::SeqCst);
+                            if WAITERS.load(Ordering::Relaxed) > 0 {
+                                let (lock, done) = &DONE;
+                                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                done.notify_all();
+                            }
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
+                            AVAILABLE_ANY.notify_one();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
@@ -961,11 +1115,11 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &earlier));
+        assert!(queue.pop(false, 1, 1).is_none());
     }
 
     #[test]
@@ -977,18 +1131,18 @@ mod tests {
             assert_eq!(queue.push_as(p, EARLY, true), Some(true));
         }
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
-        // The quick one first, then one long one at a time; one a draw asks
+        // The quick one first, then one long one at a time while throttled; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &long));
+        assert!(queue.pop(false, 1, 1).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
-        assert!(queue.pop(false, 1).is_none());
-        queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(queue.pop(false, 1, 1).is_none());
+        // With requested & early both empty, idle workers can drain slow up to idle_slow_limit.
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 2).unwrap(), &longer));
+        assert!(queue.pop(false, 1, 2).is_none());
     }
 
     /// Passes over the screen go before all others, and workers of their own
@@ -1004,8 +1158,8 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
-        assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1, 1).unwrap(), &screen));
+        assert!(queue.pop(true, 1, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, 1).unwrap(), &world));
     }
 }

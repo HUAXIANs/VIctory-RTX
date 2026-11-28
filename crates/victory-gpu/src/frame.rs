@@ -67,6 +67,24 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_FRAME_INTERVAL_US=<n>`: frames begin every `n` microseconds
+/// whatever interval the title sets (16667: 60 a second, 8333: 120, 1000:
+/// as fast as frames are made). Overrides our frame clock alone without
+/// patching the title's own frame-rate setting (leaving its simulation and
+/// per-frame scale untouched). Values outside 1,000..=1,000,000 are ignored.
+fn interval_override() -> Option<Duration> {
+    static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?.trim().parse::<u64>().ok()?;
+        let interval = (1_000..=1_000_000).contains(&us).then(|| Duration::from_micros(us));
+        match interval {
+            Some(interval) => tracing::info!(?interval, "VICTORY_FRAME_INTERVAL_US: frame interval overridden"),
+            None => tracing::warn!(us, "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored"),
+        }
+        interval
+    })
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -74,15 +92,17 @@ pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
-    _flags: u32,
+    period: u32,
+    flags: u32,
 ) -> HRESULT {
     let asked_by_title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let interval = asked().unwrap_or(asked_by_title);
-    tracing::info!(?interval, title = ?asked_by_title, "frame interval");
+    // VICTORY_FRAME_INTERVAL_MS (with the title's own rate patched to match)
+    // first, then VICTORY_FRAME_INTERVAL_US (our clock alone).
+    let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
+    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -136,7 +156,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: asked().unwrap_or(SIXTIETH),
+        interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
         first: 0,
     });
     if c.interval.is_zero() {
@@ -153,6 +173,23 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
     )
+}
+
+/// Precision wait: sleeps coarse OS ticks until ~1.5 ms before the deadline,
+/// then spins the short tail so Windows timer granularity never adds +1..15 ms
+/// pacing jitter.
+#[inline]
+fn sleep_precise(dur: Duration) {
+    const SPIN_TAIL: Duration = Duration::from_micros(1_500);
+    let target = Instant::now() + dur;
+    if let Some(coarse) = dur.checked_sub(SPIN_TAIL)
+        && !coarse.is_zero()
+    {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < target {
+        std::hint::spin_loop();
+    }
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -186,11 +223,13 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() {
+            sleep_precise(limit);
+        }
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            sleep_precise(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
