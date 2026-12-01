@@ -200,6 +200,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
+    Item { var: "VICTORY_AMBIENT_AIR_PROBES", label: "AIR PROBE VEIL CAP", values: &[("4", "4 (DEFAULT)"), ("2", "2"), ("1", "1"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_AMBIENT_CLEAN", label: "CLEAN INDOOR PROBES", values: ON_UNSET, live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
     Item { var: "VICTORY_HW_RT", label: "HARDWARE RAY TRACING", values: UNSET_ON, live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
@@ -338,6 +340,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE MOST LIGHT THE FOG AND HAZE MAY HAVE. LOWER KEEPS",
             "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
             "",
+        ],
+        "VICTORY_AMBIENT_AIR_PROBES" => [
+            "CAPS THE 3D AIR-PROBE VOLUME (CS_SHADEALPHA) INDOORS TO",
+            "REMOVE THE SKY-LIT BLUE/ORANGE DAY-ROOM VEIL WITHOUT RT.",
+            "4 IS DEFAULT; OFF KEEPS THE GAME'S OWN UNBOUNDED AIR.",
+        ],
+        "VICTORY_AMBIENT_CLEAN" => [
+            "ON: NEAR SURFACES (<100M) USE SMOOTH ESTIMATED LIGHT SO",
+            "STALE PROBE TILES STOP GLOWING ON FACES, EYES AND HAIR.",
+            "OFF: KEEPS RAW PROBE MAX BLEND.",
         ],
         "VICTORY_BVH_BUILDER" => [
             "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",

@@ -90,6 +90,18 @@ fn bakes(pipeline: This) -> bool {
     in_order() > 0 && !pipeline.is_null() && bakes(pipeline)
 }
 
+/// Whether `pipeline` is one of a mirror's view's ([`Front::mirror_bind`]).
+fn mirror_part(pipeline: This) -> bool {
+    #[cfg(not(test))]
+    let part = crate::mirror::binds_part(pipeline);
+    #[cfg(test)]
+    let part = {
+        let _ = crate::mirror::binds_part;
+        pipeline == tests::MIRROR
+    };
+    part
+}
+
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -146,6 +158,18 @@ impl Front {
         self.here = false;
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
+        // The initial pipeline is bound here (a new list's, or a reset's).
+        self.mirror_bind(pipeline);
+    }
+
+    /// Before a bind of one of a mirror's view's pipelines: the title's
+    /// frame now. Its mask and its sky are tied by the frame of the title's
+    /// calls (`crate::mirror::colour`); the frame when our threads translate
+    /// them is often a later one.
+    fn mirror_bind(&mut self, pipeline: This) {
+        if mirror_part(pipeline) {
+            self.put(MIRROR_FRAME, &[pipeline as u64, crate::frame::current()]);
+        }
     }
 
     /// A pipeline is bound: whether one of the bake's ([`in_order`]). From
@@ -738,6 +762,10 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+/// Ours, not a call of the title's: the title's frame at a bind of one of a
+/// mirror's view's pipelines, written down before it ([`Front::mirror_bind`]):
+/// pipeline, frame.
+const MIRROR_FRAME: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -791,10 +819,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     // Before it is written down: the bind is the first call translated at
     // the call, or the first written down again ([`in_order`]).
     front(this).bound(bakes(pipeline));
+    front(this).mirror_bind(pipeline);
     put_pipeline(this, pipeline);
 }
 pub(super) extern "system" fn clear_state(this: This, pipeline: This) {
     front(this).bound(bakes(pipeline));
+    front(this).mirror_bind(pipeline);
     put_clear_state(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
@@ -1101,6 +1131,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     super::barrier_groups(list, n as u32, std::ptr::null());
                 }
             }
+            MIRROR_FRAME => state::mirror_frame(list, w[0] as This, w[1]),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1460,6 +1491,8 @@ mod tests {
 
     /// The pipeline the tests take for one of the bake's.
     pub(super) const BAKE: This = 0x1000 as This;
+    /// The pipeline the tests take for one of a mirror's view's.
+    pub(super) const MIRROR: This = 0x2000 as This;
 
     /// What the tests' translation saw: the value of each `TOPOLOGY` call,
     /// and whether the title's thread translated it.

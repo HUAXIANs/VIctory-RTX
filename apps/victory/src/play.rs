@@ -106,9 +106,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing
+    // Light without the title's ray tracing (VIctory-RTX v2 spotless indoor stack:
+    // ScarlettPort #843 CS_ShadeAlpha air-probe cap + cool_fox #151 near-surface probe fix
+    // + single-bounce & chromatic garbage scrub)
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1"),
+    ("VICTORY_AMBIENT_AIR_PROBES", "4"),
+    ("VICTORY_AMBIENT_CLEAN", "1"),
+    ("VICTORY_AMBIENT_ONCE", "1"),
+    ("VICTORY_AMBIENT_CHROMA_SCRUB", "1"),
     // (VICTORY_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
     // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage

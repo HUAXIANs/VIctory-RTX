@@ -1,3 +1,18 @@
+# VIctory-RTX (v2.0.0)
+
+> **[中文说明 / Chinese README](README.zh-CN.md)**
+>
+> **VIctory-RTX v2.0.0** is rebased onto **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** (`5fabb46e`, 801 merged community PRs, DXR 1.1 hardware ray tracing, anti-aliased Segoe UI F1 menu, slim F3 stats panel, DLSS 2x–6x & FSR 3 frame generation) and integrates four targeted cross-fork breakthroughs verified on RTX 5070 Ti:
+>
+> - **NVIDIA native float lowering (`VICTORY_HOST_FLOAT`)** ported from [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (`9b11fac5`) — lowers `v_max`/`v_min`/`v_med3`/`v_mul_legacy` to exact NVIDIA host float ops for faster heavy lighting passes.
+> - **Indoor air-probe veil cap (`VICTORY_AMBIENT_AIR_PROBES`, default `4`)** ported from [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort) (`#843`, by `letstalkaboutdune`) — bounds `CS_ShadeAlpha`'s 3D air-probe volume right at the source, eliminating the sky-lit electric-blue/orange indoor haze without ray tracing.
+> - **Title-frame mirror & sky synchronization** ported from [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort) (`#839`, by `letstalkaboutdune`) — ties mirror material mask and sky passes to the title's logical frame under `VICTORY_THIN=1`, removing cross-frame mirror/indoor flickers.
+> - **Near-surface clean probe pass (`VICTORY_AMBIENT_CLEAN=1`, default ON in `victory play`)** ported from [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox) (`#151`, by `NoLogicAlan`) — eliminates stale 16×16 probe tiles and glowing faces/eyes/hair on surfaces within 100 m, exposed alongside `AIR PROBE VEIL CAP` directly in the in-game **F1** menu.
+>
+> All original commit history and upstream credits from [Marvisak/VIctory](https://github.com/Marvisak/VIctory) and [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) are preserved in full (GPL-3.0-or-later). **This repository contains no game files, keys, or vendor DLLs.**
+
+---
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
