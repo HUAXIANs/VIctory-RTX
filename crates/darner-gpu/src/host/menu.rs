@@ -180,7 +180,8 @@ fn page_of(var: &str) -> &'static str {
     match var {
         X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | "DARNER_MENU_FPS" => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
-        | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
+        | "DARNER_AMBIENT_AIR" | "DARNER_AMBIENT_AIR_PROBES" | "DARNER_AMBIENT_CLEAN" | "DARNER_WATER_LIGHT"
+        | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
@@ -514,6 +515,8 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "DARNER_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "DARNER_AMBIENT_AIR", label: "FOG CAP", values: &[("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
+    Item { var: "DARNER_AMBIENT_AIR_PROBES", label: "AIR PROBE VEIL CAP", values: &[("4", "4 (DEFAULT)"), ("2", "2"), ("1", "1"), ("0", "OFF")], live: false },
+    Item { var: "DARNER_AMBIENT_CLEAN", label: "CLEAN INDOOR PROBES", values: ON_UNSET, live: false },
     // Off by default; HARDWARE is being measured (crate::hwrt).
     Item { var: RT, label: "RAY TRACING", values: &[("off", "OFF"), ("software", "SOFTWARE"), ("hardware", "HARDWARE")], live: false },
     // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
@@ -803,6 +806,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "THE MOST LIGHT THE FOG AND HAZE MAY HAVE. LOWER KEEPS",
             "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
             "",
+        ],
+        "DARNER_AMBIENT_AIR_PROBES" => [
+            "CAPS THE 3D AIR-PROBE VOLUME (CS_SHADEALPHA) INDOORS TO",
+            "REMOVE THE SKY-LIT BLUE/ORANGE DAY-ROOM VEIL WITHOUT RT.",
+            "4 IS DEFAULT; OFF KEEPS THE GAME'S OWN UNBOUNDED AIR.",
+        ],
+        "DARNER_AMBIENT_CLEAN" => [
+            "ON: NEAR SURFACES (<100M) USE SMOOTH ESTIMATED LIGHT SO",
+            "STALE PROBE TILES STOP GLOWING ON FACES, EYES AND HAIR.",
+            "OFF: KEEPS RAW PROBE MAX BLEND.",
         ],
         RT => [
             "THE GAME LIGHT, SHADOWS AND REFLECTIONS. SOFTWARE: ON THE",

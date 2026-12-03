@@ -83,6 +83,11 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Shades the probes whose light the air reads (`CS_ShadeAlpha`).
+    AirProbes,
+    /// The title's other program for them (`CS_GatherAndShadeAlpha_Fallback`):
+    /// not followed, its tables are not known; only said in the log.
+    AirProbesFallback,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
@@ -97,6 +102,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_ShadeAlpha_") {
+        Some(Role::AirProbes)
+    } else if has(b"CS_GatherAndShadeAlpha_Fallback") {
+        Some(Role::AirProbesFallback)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -120,6 +129,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the light of the air's probes is (a volume, R11G11B10; at (1, 88)
+/// the program writes an R8G8B8A8 volume of the same size, left as it is).
+pub(crate) const AIR_PROBES: (u8, u32) = (1, 96);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -156,12 +168,40 @@ fn set() -> Set {
 /// no stand-in set the builder is not asked (asking it can make its
 /// pipelines).
 pub(crate) fn on(role: Role) -> bool {
+    if role == Role::AirProbes && air_probes().is_none() {
+        return false;
+    }
+    if role == Role::AirProbesFallback {
+        fallback_seen();
+        return false;
+    }
     let set = set();
     if set == Set::Off && specular().is_none() {
         return false;
     }
     let builder = crate::pipeline::rays_found();
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
+}
+
+/// The probes' fallback ran: said once, when the bound on the air's probes
+/// would have run (on, the estimate set, no rays), so a veil that comes back
+/// with it is not silent. With no stand-in set the builder is not asked.
+fn fallback_seen() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if SAID.is_completed()
+        || air_probes().is_none()
+        || !matches!(set(), Set::Estimate(_))
+        || crate::pipeline::rays_found()
+    {
+        return;
+    }
+    SAID.call_once(|| {
+        tracing::warn!(
+            "the air's probes were shaded by CS_GatherAndShadeAlpha_Fallback: its light is not \
+             bounded (DARNER_AMBIENT_AIR_PROBES follows CS_ShadeAlpha only), the veil in a \
+             room's air may come back"
+        );
+    });
 }
 
 /// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
@@ -317,6 +357,50 @@ fn air() -> f32 {
     })
 }
 
+/// The most the air's probes hold without rays, as a multiple of the room's
+/// light (`DARNER_AMBIENT_AIR_PROBES=<multiple>`; unset or empty: four
+/// times, as the diffuse light the resolve leaves; `0` or under, `off`,
+/// `false`, `no` in any case: the title's, the veil with it; anything else:
+/// four times, said once in the log). Ported from `ZigZagBoi1/ScarlettPort`
+/// `#843` (by `letstalkaboutdune`, GPL-3.0).
+fn air_probes() -> Option<f32> {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("DARNER_AMBIENT_AIR_PROBES") {
+        return on.then(|| air_probes_set().unwrap_or(AIR_PROBES_MOST));
+    }
+    air_probes_set()
+}
+
+const AIR_PROBES_MOST: f32 = 4.0;
+
+fn air_probes_set() -> Option<f32> {
+    static SET: OnceLock<Option<f32>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let text = std::env::var("DARNER_AMBIENT_AIR_PROBES").unwrap_or_default();
+        parse_air_probes(&text).unwrap_or_else(|| {
+            tracing::warn!(
+                set = %text,
+                "DARNER_AMBIENT_AIR_PROBES is no multiple nor off: the air's probes bounded at \
+                 four times the room's light"
+            );
+            Some(AIR_PROBES_MOST)
+        })
+    })
+}
+
+/// The multiple, `Some(None)` for off, `None` for text that is neither.
+fn parse_air_probes(set: &str) -> Option<Option<f32>> {
+    let set = set.trim();
+    if set.is_empty() {
+        return Some(Some(AIR_PROBES_MOST));
+    }
+    if ["off", "false", "no"].iter().any(|off| set.eq_ignore_ascii_case(off)) {
+        return Some(None);
+    }
+    let v = set.parse::<f32>().ok().filter(|v| v.is_finite())?;
+    Some((v > 0.0).then_some(v))
+}
+
 /// Opt-in chromatic probe-garbage scrub (`DARNER_AMBIENT_CHROMA_SCRUB=1`; off
 /// by default): drops acid-green and electric-cyan spikes left by unbuilt or
 /// stale screen probes on thin foliage edges while preserving neutral daylight,
@@ -399,6 +483,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
+#ifdef CLEAN
+        c = min(c, float3(30.0, 30.0, 30.0));
+#endif
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
@@ -414,7 +501,11 @@ void mean() {
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+    float3 updated = was.a > 0.0 ? lerp(was.rgb, now, rate) : now;
+#ifdef CLEAN
+    updated = min(updated, 2.0);
+#endif
+    cells[CELLS] = float4(updated, 1.0);
 }
 #endif
 
@@ -486,6 +577,26 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     }
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
+#ifdef CLEAN
+    cap = min(cap, 0.5);
+#endif
+    float3 c = scattered[at];
+    float has = dot(c, LUMA);
+    if (has > cap) scattered[at] = c * (cap / has);
+}
+// The light of the air's probes (`CS_ShadeAlpha`'s volume): no more than a
+// multiple (`air`) of the room's, as the last seconds showed it. The probes
+// stand in a grid in the world, not on the picture, so no surface seen in
+// their direction is taken; their colour is kept.
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void clear_probes(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    scattered.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    float4 room = cells[CELLS];
+    if (room.a == 0.0) return;
+    float cap = air * dot(room.rgb, LUMA);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -682,7 +793,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with them).
+#ifdef CLEAN
+    // Without ray tracing, CS_ScreenProbes_TemporalResolve leaves stale probe
+    // tiles (16x16 blocks) where probes got no hits, and `max` keeps them:
+    // the mosaic/glow on faces, eyes, and hair (cool_fox #151, NoLogicAlan).
+    // Near surfaces take `found * least`; past 100 m `was` comes back, fully
+    // by 250 m, for the sky's light.
+    float sky = saturate((c.z - 100.0) / 150.0);
+    float3 now = lerp(found * least, max(was, found * least), sky);
+#else
     float3 now = max(was, found * least);
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -720,6 +841,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    probes: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
@@ -731,10 +853,27 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// `DARNER_AMBIENT_CLEAN=1`: the passes' clamps and the near-surface probe
+/// fix of `DoubleGhosty/cool_fox#151` (by NoLogicAlan): stale probe tiles on
+/// faces, eyes and hair give way to the estimate, and very bright cells, air
+/// and lamps are capped.
+fn clean() -> &'static str {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("DARNER_AMBIENT_CLEAN").is_some_and(|v| v == "1")) {
+        "#define CLEAN\n"
+    } else {
+        ""
+    }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n#define HOLD {:?}\n{SOURCE}", hold()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n#define HOLD {:?}\n{}{SOURCE}", hold(), clean()),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -754,6 +893,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let probes = pipeline("AIR", s!("clear_probes"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
@@ -767,6 +907,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         air,
+        probes,
         reflect,
         bound,
         cells: made(CELL_BYTES)?,
@@ -1126,6 +1267,9 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+    if role == Role::AirProbesFallback {
+        return false;
+    }
     let Some(pass) = pass() else {
         return false;
     };
@@ -1141,6 +1285,26 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
+    }
+    // The air's probes: bounded by the estimate's room, so not with a constant.
+    let probes = match role {
+        Role::AirProbes => match air_probes().filter(|_| constant == 0.0) {
+            Some(most) => most,
+            None => return false,
+        },
+        _ => 0.0,
+    };
+    if role == Role::AirProbes {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                size = ?views.size,
+                slices = views.slices,
+                most = probes,
+                "the light of the air's probes bounded after CS_ShadeAlpha: without rays they hold \
+                 the sky's light indoors (DARNER_AMBIENT_AIR_PROBES=0: the game's own light)"
+            );
+        });
     }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
@@ -1163,7 +1327,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::AirProbes { probes } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
@@ -1189,7 +1353,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
             }
+            Role::AirProbesFallback => {}
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::AirProbes => {
+                let [x, y] = views.size.map(|n| n.div_ceil(8));
+                run(&pass.probes, x, y, views.slices.div_ceil(2))
+            }
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -1224,13 +1393,15 @@ mod tests {
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
+            ("AIR", s!("clear_probes")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
-            let code = crate::host::compile(&format!("#define {part}
-{SOURCE}"), entry, s!("cs_5_1"));
+            let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
+            let clean_code = crate::host::compile(&format!("#define {part}\n#define CLEAN\n{SOURCE}"), entry, s!("cs_5_1"));
+            assert!(clean_code.is_ok(), "{part} (CLEAN): {:?}", clean_code.err());
         }
     }
 
@@ -1411,8 +1582,22 @@ mod tests {
     /// light's keep and raise, and only with the band and the estimate on:
     /// the title's reflections and air stay its own.
     #[test]
+    fn air_probe_settings() {
+        assert_eq!(parse_air_probes(""), Some(Some(4.0)));
+        assert_eq!(parse_air_probes(" "), Some(Some(4.0)));
+        assert_eq!(parse_air_probes("2"), Some(Some(2.0)));
+        assert_eq!(parse_air_probes(" 1.5 "), Some(Some(1.5)));
+        for off in ["0", "0.0", "-1", "off", "Off", "OFF", "false", "False", "no", " NO "] {
+            assert_eq!(parse_air_probes(off), Some(None), "{off}");
+        }
+        for other in ["x", "on", "inf", "nan", "1,2"] {
+            assert_eq!(parse_air_probes(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn what_runs_with_rays() {
-        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss];
+        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::AirProbes, Role::Miss];
         for role in all {
             for estimate in [false, true] {
                 assert!(runs(role, true, estimate, false, false), "{role:?} without rays");
@@ -1425,6 +1610,7 @@ mod tests {
         assert!(runs(Role::Resolve, true, true, true, true));
         assert!(runs(Role::Radiance, true, true, true, true));
         assert!(!runs(Role::Air, true, true, true, true));
+        assert!(!runs(Role::AirProbes, true, true, true, true));
         assert!(!runs(Role::Miss, true, true, true, true));
     }
 
@@ -1448,6 +1634,13 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert_eq!(role(b"indirect_light_probes:CS_ShadeAlpha_68a7b5b7_Wrapped"), Some(Role::AirProbes));
+        assert_eq!(
+            role(b"indirect_light_probes:CS_GatherAndShadeAlpha_Fallback_2ac320bb_Wrapped"),
+            Some(Role::AirProbesFallback)
+        );
+        assert!(!on(Role::AirProbesFallback));
+        assert_eq!(role(b"indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped"), None);
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);

@@ -716,6 +716,14 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// A mirror's view (`crate::mirror`): the title's frame at the call that
+    /// bound pipeline `.0`, written down with the bind when the calls are
+    /// translated later (`crate::list::thin`).
+    mirror_frame: Option<(usize, u64)>,
+    /// A mirror's view: the colour texture the list's last mask draw named,
+    /// and the title's frame of that draw. A sky of the same list takes it
+    /// first (`crate::mirror::colour`).
+    mirror_mask: Option<(usize, u64)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -2202,6 +2210,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.mirror_frame = None;
+        self.mirror_mask = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2247,6 +2257,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.mirror_frame = None;
+        self.mirror_mask = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2307,6 +2319,22 @@ impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
+    }
+
+    /// The title bound `pipeline`, one of a mirror's view's, in its frame
+    /// `frame` (`crate::list::thin`, which translates the bind later).
+    pub(crate) fn set_mirror_frame(&mut self, pipeline: This, frame: u64) {
+        self.mirror_frame = Some((pipeline as usize, frame));
+    }
+
+    /// The title's frame of a draw with the pipeline bound now: the one
+    /// written down at the bind, else the frame now (the calls are
+    /// translated at the title's).
+    fn title_frame(&self) -> u64 {
+        match self.mirror_frame {
+            Some((pipeline, frame)) if pipeline == self.pipeline => frame,
+            _ => crate::frame::current(),
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -2755,7 +2783,7 @@ impl State {
 
     /// The draw that makes a mirror view's material mask reads the view's
     /// colour: the 2D texture of 8 bits a channel among its tables' views.
-    fn mirror_colour(&self, p: &HostPipeline) {
+    fn mirror_colour(&mut self, p: &HostPipeline) {
         for stage in &p.stages {
             let t = stage.translated();
             for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
@@ -2775,7 +2803,9 @@ impl State {
                 // SAFETY: a live resource.
                 let d = unsafe { texture.GetDesc() };
                 if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 27..=29) {
-                    crate::mirror::note_colour(resource);
+                    let frame = self.title_frame();
+                    self.mirror_mask = Some((resource, frame));
+                    crate::mirror::note_colour(resource, frame);
                     return;
                 }
             }
@@ -2787,11 +2817,27 @@ impl State {
     /// scissor. True if the pass was recorded (it leaves its own state on
     /// the host list).
     fn mirror_light(&self, list: &HostList) -> bool {
+        if crate::mirror::level() == 0.0 {
+            return false;
+        }
+        // The colour of a mask of this frame of the title's (or one
+        // apart), not of the frame the translation is in
+        // (`crate::mirror::colour`).
+        let frame = self.title_frame();
+        let found = crate::mirror::colour(frame, self.mirror_mask);
+        let lit = found.is_some_and(|(colour, _)| self.mirror_light_from(list, colour));
+        crate::mirror::counted(frame, found, lit);
+        lit
+    }
+
+    /// [`State::mirror_light`] with the view's colour in title texture
+    /// `colour`.
+    fn mirror_light_from(&self, list: &HostList, colour: usize) -> bool {
         const RENDER_TARGET: u32 = 0x4;
-        let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
+        let Some(&lit) = self.targets.first() else {
             return false;
         };
-        if crate::mirror::level() == 0.0 || colour == lit {
+        if colour == lit {
             return false;
         }
         let rect = match (self.scissors.first(), self.viewports.first()) {
@@ -5567,7 +5613,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, AIR_PROBES, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -5634,7 +5680,9 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::AirProbes => AIR_PROBES,
             Role::Miss => MISS_LIGHT,
+            Role::AirProbesFallback => return false,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -5809,7 +5857,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::AirProbes | Role::AirProbesFallback => image,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`).
@@ -5888,7 +5936,9 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        // The air's volumes (what it scatters, its probes' light) are 3D.
+        let air = matches!(role, Role::Air | Role::AirProbes);
+        if of.Format.0 != format || !sizes || volume != air {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             // The image is the rays', the depth found is not the picture's.
             if without_depth(&of, image) {
@@ -7764,7 +7814,8 @@ impl State {
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::AirProbesFallback)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
         {
             unsettle_indirect(list);

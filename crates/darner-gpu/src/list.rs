@@ -3101,6 +3101,11 @@ mod state {
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_binding(this, |s| s.set_heaps(items(heaps, count)));
     }
+    /// The title's frame at its bind of `pipeline`, one of a mirror's
+    /// view's, written down before the bind (`thin`).
+    pub(super) extern "system" fn mirror_frame(this: This, pipeline: This, frame: u64) {
+        with_binding(this, |s| s.set_mirror_frame(pipeline, frame));
+    }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         with_binding(this, |s| s.set_table(true, slot, handle));
     }
