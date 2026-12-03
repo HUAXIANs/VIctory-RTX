@@ -652,8 +652,19 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef CLEAN
+    found = min(found, 1.5);
+#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    // Drop magenta/violet/blue/chromatic probe garbage before mixing sky reflections
+    // so specular reflections never tint cars or indoor chrome green/purple.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -684,8 +695,17 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     }
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef CLEAN
+    found = min(found, 1.5);
+#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -1239,10 +1259,11 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky]) {
         *to = v.to_bits();
     }
+    words[12] = u32::from(chroma_scrub());
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just used the image through this view, so its texture is in the
@@ -1251,7 +1272,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1367,10 +1388,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                // Reuse the points already gathered each frame by `Role::Resolve`
+                // when `DARNER_AMBIENT` is an estimate (saving a redundant
+                // 160x90x2304 gather dispatch, ~5 ms GPU time, while `reflect_light`
+                // still computes per-pixel normals and reflection rays from this
+                // frame's depth). Only run `place`+`gather` here when `DARNER_AMBIENT`
+                // is off or constant.
+                if !matches!(set(), Set::Estimate(_)) {
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

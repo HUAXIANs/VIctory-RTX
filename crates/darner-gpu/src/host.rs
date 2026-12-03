@@ -4050,14 +4050,14 @@ static SPARE_CARD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub(crate) fn scratch_card(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Off until a run of ours checks it (#198; measured only in a combined build):
         // `=1` turns it on for discrete NVIDIA cards with resizable BAR and at least
-        // 12 GiB, `=force` on any resizable-BAR adapter.
+        // 10 GiB DXGI VRAM budget (12 GB cards report ~11.1 GiB budget), `=force` on
+        // any resizable-BAR adapter.
         let on = match std::env::var_os("DARNER_SCRATCH_CARD") {
             Some(v) if v == "1" => {
                 host.discrete_nvidia()
                     && host.mapped_card_memory()
-                    && host.video_memory().is_some_and(|v| v[0] >= 12 << 30)
+                    && host.video_memory().is_some_and(|v| v[0] >= 10 << 30)
             }
             Some(v) if v == "force" => host.mapped_card_memory(),
             _ => false,

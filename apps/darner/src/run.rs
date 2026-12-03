@@ -754,6 +754,9 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // With `DARNER_BVH_STUB=1` and RT off, skip unused BVH build/copy/rehydrate/validate calls.
+    #[cfg(windows)]
+    let interposed = darner_hle::modules::xboxbvh::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE

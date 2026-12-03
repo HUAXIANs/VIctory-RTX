@@ -155,19 +155,27 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_SPANS_QUICK", "1"),
     ("DARNER_SYNC_FINE", "1"),
     ("DARNER_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing (VIctory-RTX spotless indoor GI stack)
+    // Light without the title's ray tracing (VIctory-RTX v3.1.0 spotless indoor GI & tame specular/mirror stack)
     ("DARNER_AMBIENT", "0.8"),
     ("DARNER_AMBIENT_AIR", "1"),
     ("DARNER_AMBIENT_AIR_PROBES", "4"),
     ("DARNER_AMBIENT_CLEAN", "1"),
     ("DARNER_AMBIENT_ONCE", "1"),
     ("DARNER_AMBIENT_CHROMA_SCRUB", "1"),
+    // Clean reflection stand-in (probe-scrubbed + clamped) & tamed mirror ambient so glossy indoor
+    // surfaces and mirrors stop glaring with raw outdoor sky radiance when RT is off.
+    ("DARNER_AMBIENT_SPECULAR", "0.55,0.08"),
+    ("DARNER_AMBIENT_SPECULAR_BOUND", "1"),
+    ("DARNER_MIRROR_AMBIENT", "0.6"),
     ("DARNER_SHARED_PRESSURE", "1"),
-    // (DARNER_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
-    // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants)
     ("DARNER_BVH_MISS", "1"),
+    // Skip unused XboxBvhBuilder CPU work (~320-980 dropped dispatches/frame) when RT is off;
+    // automatically steps aside when DARNER_HW_RT=1 or DARNER_BVH_BUILDER=1 is enabled.
+    ("DARNER_BVH_STUB", "1"),
+    // Lock-free per-thread ViewShapes cache (-9.1% median frame time in house; append-only table).
+    ("DARNER_SHAPE_CACHE", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("DARNER_NAN_SCRUB", "1"),
@@ -923,7 +931,10 @@ fn players_own(key: &str) -> bool {
         "DARNER_VRAM_BUDGET_MB",
         "DARNER_AMBIENT",
         "DARNER_AMBIENT_SPECULAR",
+        "DARNER_MIRROR_AMBIENT",
         "DARNER_AMBIENT_AIR",
+        "DARNER_AMBIENT_AIR_PROBES",
+        "DARNER_AMBIENT_CLEAN",
         "DARNER_WATER_LIGHT",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",

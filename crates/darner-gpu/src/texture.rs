@@ -981,6 +981,17 @@ static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>>
 /// lock-free on the hot memory-remap/free path (`crate::watch`).
 static HOST_WRITTEN_RANGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Monotonic generation counter bumped whenever [`HOST_WRITTEN_AT`] changes.
+/// Used by `crate::resource`'s thread-local `PLACED_SEEN` cache (`DARNER_PLACED_SEEN`)
+/// so a cached placed-texture lookup stays lock-free on the hot path yet never
+/// masks a newly baked host-written texture (`DARNER_PLACED_COPIED`).
+static HOST_WRITTEN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn host_written_gen() -> u64 {
+    HOST_WRITTEN_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[derive(Default)]
 struct WrittenAt {
     map: std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>,
@@ -993,6 +1004,7 @@ impl WrittenAt {
         if self.map.insert(address, entry).is_none() {
             HOST_WRITTEN_RANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        HOST_WRITTEN_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     fn remove_resource(&mut self, resource: usize) {
@@ -1001,6 +1013,7 @@ impl WrittenAt {
         let removed = before - self.map.len();
         if removed != 0 {
             HOST_WRITTEN_RANGES.fetch_sub(removed, std::sync::atomic::Ordering::Release);
+            HOST_WRITTEN_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             if self.map.is_empty() {
                 self.max_bytes = 0;
             }
@@ -1036,6 +1049,7 @@ impl WrittenAt {
         }
         if !resources.is_empty() {
             HOST_WRITTEN_RANGES.fetch_sub(resources.len(), std::sync::atomic::Ordering::Release);
+            HOST_WRITTEN_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             if self.map.is_empty() {
                 self.max_bytes = 0;
             }
