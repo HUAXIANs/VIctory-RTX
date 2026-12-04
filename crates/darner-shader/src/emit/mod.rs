@@ -1717,11 +1717,12 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// 64-lane union with both halves' work in every step: 13 to 124 ms a frame of card time
 /// indoors on an RTX 5070, where many lights meet many particles.
 ///
-/// The tiled shadow programs (`CS_ShadowRenderTiled*`) and the hair shadow masks
-/// (`CS_GenerateShadowMasks_HairOnly`) cost less unfolded on a 32-lane host: the
-/// `CS_ShadowRenderTiled` family -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
-/// boat scene, picture unchanged (2026-12-02).
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
+/// `CS_ShadowRenderTiled*` and `CS_GenerateShadowMasks_HairOnly` stay folded
+/// on 32-lane hosts (as in VIctory-RTX v3.1.0): unfolding them without HW RT
+/// breaks 64-lane shadow tile classification on NVIDIA, causing 16x16 black
+/// shadow blocks on terrain and a diagonal sky shadow seam (2026-12-05, RTX
+/// 5070 Ti). Override with `DARNER_WAVE_FOLDED_SKIP` when benchmarking HW RT.
+const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
 
 /// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
 /// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past

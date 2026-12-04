@@ -352,11 +352,9 @@ fn specular() -> Option<Specular> {
 /// surface's own (lamps) is counted down as well where the stand-in raised
 /// it: shortcut, no albedo to tell the two apart.
 /// `DARNER_AMBIENT_CELL_FOLLOW=<share>`: how far each of the estimate's
-/// cells moves to what it sees now at each keep (0.15 unset; 1: at once, as
-/// before). Taken raw, the frame-to-frame swings of the light the title
-/// sends out made the estimate's light pulse dark and light about once a
-/// second with the eye still (2026-12-04, RTX 3080, RT off: gone with the
-/// estimate off or a constant, not with `DARNER_AMBIENT_ONCE`).
+/// cells moves to what it sees now at each keep (1.0 unset: at once, as in
+/// v3.1.0, avoiding 64x36 screen-space lighting smearing during camera motion;
+/// set e.g. `0.15` to opt into temporal damping).
 fn cell_follow() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -364,7 +362,7 @@ fn cell_follow() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .map_or(0.15, |v| v.min(1.0))
+            .map_or(1.0, |v| v.min(1.0))
     })
 }
 

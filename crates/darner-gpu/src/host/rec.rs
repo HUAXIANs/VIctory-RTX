@@ -9,24 +9,24 @@
 //! next command recorded on the list (every command goes through [`Rec`]'s
 //! `Deref<Target = ID3D12GraphicsCommandList>`).
 //!
-//! - `DARNER_JOIN_BARRIERS=0` disables coalescing (default on).
+//! - `DARNER_JOIN_BARRIERS=1` enables coalescing (opt-in; default off so
+//!   round-trip RT/depth transitions are never silently dropped).
 //! - `DARNER_JOIN_BARRIERS_MORE=0` disables transition folding (`A -> B` then
 //!   `B -> C` becoming `A -> C`, and safe round-trips with no work between;
-//!   default on when `DARNER_JOIN_BARRIERS` is on).
+//!   default on when `DARNER_JOIN_BARRIERS=1`).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Whether barriers are coalesced (`DARNER_JOIN_BARRIERS=0` disables; default on).
+/// Whether barriers are coalesced (`DARNER_JOIN_BARRIERS=1` opts in; default off).
 pub(crate) fn on() -> bool {
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("DARNER_JOIN_BARRIERS") {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_JOIN_BARRIERS").is_none_or(|v| v != "0"))
+    crate::asked_for!("DARNER_JOIN_BARRIERS")
 }
 
 /// Whether consecutive transitions of the same resource are folded

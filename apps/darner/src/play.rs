@@ -171,8 +171,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_AMBIENT_AIR", "1"),
     ("DARNER_AMBIENT_AIR_PROBES", "4"),
     ("DARNER_AMBIENT_CLEAN", "1"),
+    ("DARNER_AMBIENT_ALPHA", "0"),
     ("DARNER_AMBIENT_ONCE", "1"),
     ("DARNER_AMBIENT_CHROMA_SCRUB", "1"),
+    ("DARNER_AMBIENT_CELL_FOLLOW", "1.0"),
     // Clean reflection stand-in (probe-scrubbed + clamped) & tamed mirror ambient so glossy indoor
     // surfaces and mirrors stop glaring with raw outdoor sky radiance when RT is off.
     ("DARNER_AMBIENT_SPECULAR", "0.55,0.08"),

@@ -591,12 +591,13 @@ fn is_neutral(raw: usize) -> bool {
         .any(|n| n.get().and_then(Option::as_ref).is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
 }
 
-/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x00`).
-/// Default off (`0x00` transparent alpha) so unstreamed smoke, particle, decal,
-/// and alpha-tested cutout textures stay invisible instead of showing gray quads
-/// (`Androtim/MiniVI` #420, GPL-3.0).
+/// Whether the neutral stand-in uses opaque `0x80` bytes across all four
+/// channels (default on, matching v3.1.0 so streaming cutout/foliage/hair
+/// textures never clip into transparent holes; set `DARNER_STANDIN_OPAQUE=0`
+/// to opt into transparent `0x00` alpha).
 fn standin_opaque() -> bool {
-    crate::asked_for!("DARNER_STANDIN_OPAQUE")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_STANDIN_OPAQUE").is_none_or(|v| v != "0"))
 }
 
 const fn format_without_alpha(format: u32) -> bool {
@@ -626,7 +627,7 @@ const fn standin_component_mapping(format: u32) -> u32 {
 }
 
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
-/// R8G8B8A8 `[0x80, 0x80, 0x80, 0x00]` (or `0xff` with `DARNER_STANDIN_OPAQUE=1`),
+/// R8G8B8A8 `0x80` (or `[0x80, 0x80, 0x80, 0x00]` with `DARNER_STANDIN_OPAQUE=0`),
 /// every face of a cube filled.
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
@@ -638,12 +639,17 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let host = host()?;
     let device = &host.device;
     let (from, data) = host.upload_buffer(256)?;
-    let texel: [u8; 4] = [0x80, 0x80, 0x80, if standin_opaque() { 0xff } else { 0x00 }];
+    let opaque = standin_opaque();
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0, 256);
-        std::ptr::copy_nonoverlapping(texel.as_ptr(), data, 4);
+        if opaque {
+            std::ptr::write_bytes(data, 0x80, 256);
+        } else {
+            let texel: [u8; 4] = [0x80, 0x80, 0x80, 0x00];
+            std::ptr::write_bytes(data, 0, 256);
+            std::ptr::copy_nonoverlapping(texel.as_ptr(), data, 4);
+        }
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
