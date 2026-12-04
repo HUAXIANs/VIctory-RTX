@@ -69,11 +69,34 @@ fn bucket(run: u32) -> usize {
     }
 }
 
+/// Command list target that accepts D3D12 resource barriers.
+pub(crate) trait BarrierSink {
+    /// # Safety
+    /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
+    unsafe fn emit_barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]);
+}
+
+impl BarrierSink for ID3D12GraphicsCommandList {
+    #[inline]
+    unsafe fn emit_barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: caller's contract.
+        unsafe { self.ResourceBarrier(barriers) };
+    }
+}
+
+impl BarrierSink for crate::host::rec::Rec {
+    #[inline]
+    unsafe fn emit_barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: caller's contract.
+        unsafe { self.barriers(barriers) };
+    }
+}
+
 /// Records `barriers` on `list`, counted by kind when the statistics are on.
 ///
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
-pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+pub(crate) unsafe fn rb<L: BarrierSink + ?Sized>(list: &L, barriers: &[D3D12_RESOURCE_BARRIER]) {
     if on() {
         add(CALLS, 1);
         for b in barriers {
@@ -93,7 +116,7 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
         }
     }
     // SAFETY: the caller's.
-    unsafe { list.ResourceBarrier(barriers) };
+    unsafe { list.emit_barriers(barriers) };
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.

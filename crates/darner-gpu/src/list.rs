@@ -4200,7 +4200,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
         return;
     }
     let mut emitted_enhanced = false;
@@ -4236,7 +4236,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
         return;
     }
     if !g.uavs.is_empty() {
@@ -4245,7 +4245,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             std::slice::from_raw_parts(g.uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), g.uavs.len())
         };
         // SAFETY: open list and live resources.
-        unsafe { list.list.ResourceBarrier(host) };
+        unsafe { list.list.barriers(host) };
     }
     crate::host::place::NARROW_STATS[2].fetch_add(1, Relaxed);
 }

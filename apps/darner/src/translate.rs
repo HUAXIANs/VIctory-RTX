@@ -287,6 +287,8 @@ pub fn run(
     }
     // `DARNER_HOST_RDNA=1`: as for an AMD RDNA card (`DARNER_RDNA_FLOAT`).
     darner_shader::emit::set_host_rdna(std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1"));
+    // `DARNER_HOST_NVIDIA=1`: as for an NVIDIA card (its forms only with `DARNER_HOST_FLOAT`).
+    darner_shader::emit::set_host_nvidia(std::env::var_os("DARNER_HOST_NVIDIA").is_some_and(|v| v == "1"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

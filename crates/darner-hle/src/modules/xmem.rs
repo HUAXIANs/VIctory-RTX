@@ -21,7 +21,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGu
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use darner_gpu::memcalls::sys::{
@@ -1153,7 +1153,7 @@ fn page_file(dir: &Path) -> io::Result<File> {
             .write(true)
             .create_new(true)
             .share_mode(0)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY)
             .open(path)
         {
             Ok(file) => return Ok(file),
@@ -1910,10 +1910,17 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // The configured directory applies only under Wine. Native Windows
-    // retains its existing pagefile sections even if it reads the same
-    // cross-platform configuration.
-    let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
+    // Back physical-page sections with sparse temporary delete-on-close files
+    // under Wine, or on native Windows when explicitly requested via
+    // `DARNER_XMEM_PAGE_FILES=1` (keeps pages in physical RAM without charging
+    // the Windows pagefile commit limit on tight-commit hosts).
+    static PAGE_FILES_WIN: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("DARNER_XMEM_PAGE_FILES").is_some_and(|v| v == "1")
+    });
+    let dir = (on_wine() || *PAGE_FILES_WIN)
+        .then(|| PAGE_FILES.get())
+        .flatten()
+        .map(PathBuf::as_path);
     let reused = (dir.is_none() && !on_wine() && kept::limit() != 0).then(|| kept::take(n)).flatten();
     let section = match reused.map_or_else(|| Section::new(size, n, dir), |k| Ok(Section::reused(k))) {
         Ok(section) => Arc::new(section),

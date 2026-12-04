@@ -355,6 +355,9 @@ pub fn run(
     let cfg = darner_core::Config::load()?;
     if let Some(dir) = cfg.prepare_page_files()? {
         darner_hle::modules::xmem::use_page_files(dir);
+    } else if std::env::var_os("DARNER_XMEM_PAGE_FILES").is_some_and(|v| v == "1") {
+        let dir = cfg.cache_subdir("page-files")?.canonicalize()?;
+        darner_hle::modules::xmem::use_page_files(dir);
     }
     if std::env::var("DARNER_CARD_CPU_FILE").as_deref() == Ok("1") {
         // cache_subdir enforces the asset policy; the absolute path survives

@@ -402,9 +402,25 @@ pub(crate) fn builder_allowed() -> bool {
 /// builder runs, or hardware ray tracing (`DARNER_HW_RT=1`, [`crate::hwrt`])
 /// builds the structures. The stand-ins for traced light
 /// (`crate::ambient`, `crate::mirror`) stand aside then.
+///
+/// A frame where the builder only rests ([`builder_rests`]) counts as one
+/// with rays: the stand-ins stay aside there too, so that with ray tracing
+/// on the picture is the title's own throughout and does not switch to
+/// theirs and back a frame or two at a time.
 #[cfg(windows)]
 pub(crate) fn rays_found() -> bool {
-    builder_runs() || crate::hwrt::active()
+    crate::hwrt::active() || builder_runs() || builder_resting()
+}
+
+/// The builder is allowed and able (all of its pipelines made, as far as
+/// known) and rests for this frame only.
+#[cfg(windows)]
+fn builder_resting() -> bool {
+    if !builder_allowed() {
+        return false;
+    }
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    b.off != b.pipelines.len() && crate::frame::current() < b.rests
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see

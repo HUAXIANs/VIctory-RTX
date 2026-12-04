@@ -1081,6 +1081,8 @@ mod tests {
             "DARNER_BVH_NO_HIT",
             "DARNER_BVH_BUILDER",
             "DARNER_RDNA_FLOAT",
+            // (on an NVIDIA host `host_rdna` is `host_float`)
+            "DARNER_HOST_FLOAT",
             // #404: keyed only when on, beside DARNER_BVH_NO_HIT.
             "DARNER_PORT_CBV",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).

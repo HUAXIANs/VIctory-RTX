@@ -277,6 +277,11 @@ pub(crate) struct HostHeap {
     /// `SLOT_STRIDES_COUNT` dwords followed by the guest view addresses,
     /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// RAM shadow of [`HostHeap::strides`] so unchanged slots skip write-combining
+    /// `write_volatile` flushes (`ReTerryDavis/ReVIctory`, commit `1ee967b`, GPL-3.0).
+    stride_shadow: Box<[std::sync::atomic::AtomicU32]>,
+    /// RAM shadow of view addresses so unchanged slots skip write-combining flushes.
+    address_shadow: Box<[std::sync::atomic::AtomicU64]>,
     /// Persistent slots already published, for the remainder rewrite census.
     published_strides: Slots,
     strides_wb: bool,
@@ -586,8 +591,43 @@ fn is_neutral(raw: usize) -> bool {
         .any(|n| n.get().and_then(Option::as_ref).is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
 }
 
+/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x00`).
+/// Default off (`0x00` transparent alpha) so unstreamed smoke, particle, decal,
+/// and alpha-tested cutout textures stay invisible instead of showing gray quads
+/// (`Androtim/MiniVI` #420, GPL-3.0).
+fn standin_opaque() -> bool {
+    crate::asked_for!("DARNER_STANDIN_OPAQUE")
+}
+
+const fn format_without_alpha(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_B5G6R5_UNORM
+    )
+}
+
+const fn standin_component_mapping(format: u32) -> u32 {
+    if format_without_alpha(format) {
+        (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12)
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    }
+}
+
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
-/// R8G8B8A8 0x80, every face of a cube filled.
+/// R8G8B8A8 `[0x80, 0x80, 0x80, 0x00]` (or `0xff` with `DARNER_STANDIN_OPAQUE=1`),
+/// every face of a cube filled.
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
@@ -598,10 +638,12 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let host = host()?;
     let device = &host.device;
     let (from, data) = host.upload_buffer(256)?;
+    let texel: [u8; 4] = [0x80, 0x80, 0x80, if standin_opaque() { 0xff } else { 0x00 }];
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0x80, 256);
+        std::ptr::write_bytes(data, 0, 256);
+        std::ptr::copy_nonoverlapping(texel.as_ptr(), data, 4);
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -680,16 +722,17 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURE3D: u32 = 8;
     const TEXTURECUBE: u32 = 9;
     const TEXTURECUBE_ARRAY: u32 = 10;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (dimension, format) = match view {
+        View::Shader(_, Some(desc)) => (desc[1], desc[0]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[1], desc[0]),
+        _ => (0, 0),
     };
     let all = neutral_all_kinds();
+    let mapping = standin_component_mapping(crate::resource::pc_format(format));
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: dimension,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: mapping,
         Anonymous: anonymous,
     };
     let (kind, desc) = match dimension {
@@ -3672,6 +3715,16 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
+            stride_shadow: (0..if strides.is_some() {
+                (count + extra).min(darner_shader::emit::SLOT_STRIDES_COUNT)
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            address_shadow: (0..if strides.is_some() { count } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             strides,
             published_strides: Slots::new(if sampler || !darner_shader::emit::view_start_remainder() { 0 } else { count as usize }),
             strides_wb,
@@ -4457,7 +4510,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some(kept) = make_in(&view, self.at(slot), None, None, self.sampler) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -4757,7 +4810,7 @@ impl HostHeap {
         }
         let kept = if read && matches!(class, Class::Texture | Class::Target) {
             let began = std::time::Instant::now();
-            let kept = make_twinned(view, self.at(index), self.twin(index), None);
+            let kept = make_in(view, self.at(index), self.twin(index), None, self.sampler);
             noneutral::COUNTS.upload_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             kept
         } else {
@@ -4962,7 +5015,7 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            if let Some(kept) = make_in(&view, self.at(index), None, None, self.sampler) {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -5039,7 +5092,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            if let Some(kept) = make_in(&view, self.at(f.index), None, None, self.sampler) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -5770,28 +5823,44 @@ impl HostHeap {
     }
 
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
-    /// the host's [`darner_shader::emit::SLOT_STRIDES`] table.
+    /// the host's [`darner_shader::emit::SLOT_STRIDES`] table, skipping the
+    /// write-combining store when `stride_shadow` already holds `word`.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < darner_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // single aligned dword: either value is one the slot had, and
-            // dynamic slots are exclusively owned until submission finishes).
-            unsafe {
-                let entry = (*data as *mut u32).add(index as usize);
+            if let Some(cached) = self.stride_shadow.get(index as usize) {
+                let prev = cached.load(Ordering::Relaxed);
+                if prev == word {
+                    return;
+                }
                 if index < self.count && darner_shader::emit::view_start_remainder() {
                     if self.published_strides.contains(index) {
-                        let old = entry.read_volatile();
-                        if (old ^ word) & darner_shader::emit::VIEW_START_MASK != 0 {
+                        if (prev ^ word) & darner_shader::emit::VIEW_START_MASK != 0 {
                             viewstart::REWRITTEN.fetch_add(1, Ordering::Relaxed);
                         }
                     } else {
                         self.published_strides.put(index);
                     }
                 }
-                entry.write_volatile(word);
+                cached.store(word, Ordering::Relaxed);
+            } else if index < self.count && darner_shader::emit::view_start_remainder() {
+                if self.published_strides.contains(index) {
+                    // SAFETY: inside the mapping.
+                    let old = unsafe { (*data as *mut u32).add(index as usize).read_volatile() };
+                    if (old ^ word) & darner_shader::emit::VIEW_START_MASK != 0 {
+                        viewstart::REWRITTEN.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    self.published_strides.put(index);
+                }
+            }
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // single aligned dword: either value is one the slot had, and
+            // dynamic slots are exclusively owned until submission finishes).
+            unsafe {
+                (*data as *mut u32).add(index as usize).write_volatile(word);
             }
         }
     }
@@ -5807,6 +5876,12 @@ impl HostHeap {
             self.addressed.put(index);
         } else if !self.addressed.remove(index) {
             return;
+        }
+        if let Some(cached) = self.address_shadow.get(index as usize) {
+            if cached.load(Ordering::Relaxed) == address {
+                return;
+            }
+            cached.store(address, Ordering::Relaxed);
         }
         // SAFETY: mirror callers bound index to the title slots. The header
         // and entries are aligned u64s. The final null entry is never written.
@@ -6034,7 +6109,7 @@ impl HostHeap {
     /// neutral texture: [`HostHeap::table_slot_unmade`]).
     pub(crate) fn make_at(&self, index: u32, view: &View) -> bool {
         let mut bias = 0;
-        let kept = make_twinned(view, self.at(index), self.twin(index), Some(&mut bias));
+        let kept = make_in(view, self.at(index), self.twin(index), Some(&mut bias), self.sampler);
         let made = kept.is_some();
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -6320,7 +6395,7 @@ impl HostHeap {
                             let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + at as usize * views_step };
                             let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + (at + 1) as usize * views_step };
                             let mut bias = 0;
-                            let Some(kept) = make_twinned(&made.view, slot_main, Some(slot_twin), Some(&mut bias)) else {
+                            let Some(kept) = make_in(&made.view, slot_main, Some(slot_twin), Some(&mut bias), false) else {
                                 views.made.remove(&words);
                                 return None;
                             };
@@ -6349,7 +6424,7 @@ impl HostHeap {
             }
             let twin = twinned(&view);
             let mut bias = 0;
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), Some(&mut bias))?;
+            let kept = make_in(&view, views.slot(at), Some(views.slot(at + 1)), Some(&mut bias), false)?;
             let stride_word = view_stride_word(&view) | (bias << darner_shader::emit::VIEW_START_SHIFT);
             let texture = is_texture_view(&view);
             let buf_copy = if fast && !texture && matches!(view, View::Placed(..)) && placed_texture(&view).is_none() {
@@ -7091,7 +7166,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index), Some(&mut bias))
+                make_in(&view, self.at(index), self.twin(index), Some(&mut bias), self.sampler)
             };
             // A texture's view not made (yet): what it shows meanwhile
             // ([`noneutral`]; off: the neutral texture, as below).
@@ -8331,6 +8406,27 @@ fn note_highest_slot(index: u32, count: u32) {
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None, None)
+}
+
+/// [`make_twinned`] into a slot of a sampler heap (`sampler_heap`) or a view
+/// heap, refusing to call `CreateSampler` in a CBV/SRV/UAV view heap
+/// (`ReTerryDavis/ReVIctory` c8e29fa7 / `SandBar` af455ee6, GPL-3.0).
+fn make_in(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    bias: Option<&mut u32>,
+    sampler_heap: bool,
+) -> Option<Kept> {
+    if !sampler_heap && matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen <= 16 || seen.is_power_of_two() {
+            tracing::warn!(seen, "a sampler's record in a heap of views: not made there (D3D12 makes samplers only in sampler heaps)");
+        }
+        return None;
+    }
+    make_twinned(view, at, twin, bias)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes

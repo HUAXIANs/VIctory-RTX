@@ -626,8 +626,12 @@ enum Job {
     /// the parts of it are known when they are.
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
-    /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(crate::fence::FenceRef, u64)>),
+    /// begin in the order (and whether a GPU-satisfied wait or cross-queue
+    /// borrow separates them from the previous part), plus signals behind them.
+    ///
+    /// No-wait join drain skip ported from `ReTerryDavis/ReVIctory` (`GPL-3.0`,
+    /// commit `b90eeea4a9ddd03dcb7a797b07094700e606efee`).
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<(usize, bool)>, Vec<(crate::fence::FenceRef, u64)>),
     /// A signal of the queue's (the fence is held, as for a wait).
     Signal(crate::fence::FenceRef, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -647,6 +651,36 @@ enum Ask {
     Wait(crate::fence::FenceRef, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueJoin {
+    Reject,
+    AlreadyMet,
+    WaitOnGpu,
+    MetAhead,
+}
+
+fn classify_value_join(
+    already_met: bool,
+    local_meets: impl FnOnce() -> bool,
+    ahead_meets: impl FnOnce() -> bool,
+) -> ValueJoin {
+    if already_met {
+        ValueJoin::AlreadyMet
+    } else if local_meets() {
+        ValueJoin::WaitOnGpu
+    } else if ahead_meets() {
+        ValueJoin::MetAhead
+    } else {
+        ValueJoin::Reject
+    }
+}
+
+thread_local! {
+    /// Whether a GPU-satisfied wait was absorbed since the last joined part
+    /// (requiring a GPU joint cut before the next part).
+    static JOIN_NEEDS_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Work for Job {
@@ -777,25 +811,33 @@ impl Work for Job {
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
+        let mut wait_on_gpu = false;
         match &next {
             Job::Value(_, wait) => {
-                let met = wait.met();
-                let ahead = !met && crate::host::late_met_known(wait) == Some(true);
-                if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    return Err(next);
-                }
-                // Met by a flight in the air: on a queue of its own the
-                // submission would wait for it.
-                if ahead && crate::host::two_queues::on() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    crate::host::two_queues::value_passed(queue, wait);
+                match classify_value_join(
+                    wait.met(),
+                    || hosts().any(|list| crate::host::will_meet(list, wait)),
+                    || crate::host::late_met_known(wait) == Some(true),
+                ) {
+                    ValueJoin::Reject => return Err(next),
+                    ValueJoin::AlreadyMet => {}
+                    ValueJoin::WaitOnGpu => wait_on_gpu = true,
+                    ValueJoin::MetAhead => {
+                        // Met by a flight in the air: on a queue of its own the
+                        // submission would wait for it.
+                        if crate::host::two_queues::on() {
+                            crate::host::two_queues::value_passed(queue, wait);
+                        }
+                    }
                 }
             }
             Job::Wait(fence, value) => {
                 let value = *value;
-                if crate::fence::completed(fence.as_this()) < value
-                    && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value)
-                {
-                    return Err(next);
+                if crate::fence::completed(fence.as_this()) < value {
+                    if !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value) {
+                        return Err(next);
+                    }
+                    wait_on_gpu = true;
                 }
             }
             Job::Signal(..) => {}
@@ -809,17 +851,24 @@ impl Work for Job {
         }
         let taken = std::mem::replace(self, Job::Wait(crate::fence::FenceRef::none(), 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
+            Job::Run(queue, lists, order) => {
+                JOIN_NEEDS_WAIT.set(false);
+                (queue, lists, order, Vec::new(), Vec::new())
+            }
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
             other => {
                 *self = other;
                 return Err(next);
             }
         };
+        if wait_on_gpu {
+            JOIN_NEEDS_WAIT.set(true);
+        }
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(_, more, then) => {
-                parts.push(order.len());
+            Job::Run(other, more, then) => {
+                let waited = JOIN_NEEDS_WAIT.take() || other != queue;
+                parts.push((order.len(), waited));
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
