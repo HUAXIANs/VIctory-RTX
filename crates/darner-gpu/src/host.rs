@@ -19496,6 +19496,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
+        crate::mirror::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);

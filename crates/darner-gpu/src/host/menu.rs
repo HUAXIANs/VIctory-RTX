@@ -211,7 +211,8 @@ fn page_of(var: &str) -> &'static str {
     match var {
         X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
-        | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
+        | "DARNER_AMBIENT_AIR" | "DARNER_AMBIENT_AIR_PROBES" | "DARNER_AMBIENT_CLEAN" | "DARNER_WATER_LIGHT"
+        | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
@@ -576,6 +577,8 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_PROBE_NEUTRAL", label: "menu.setting.neutral_probe_light", values: &[("0.3", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_AMBIENT_SPECULAR", label: "menu.setting.reflection_estimate", values: ON_UNSET, live: false },
     Item { var: "DARNER_AMBIENT_AIR", label: "menu.setting.fog_cap", values: &[("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "menu.value.none")], live: false },
+    Item { var: "DARNER_AMBIENT_AIR_PROBES", label: "AIR PROBE VEIL CAP", values: &[("4", "4 (DEFAULT)"), ("2", "2"), ("1", "1"), ("0", "OFF")], live: false },
+    Item { var: "DARNER_AMBIENT_CLEAN", label: "CLEAN INDOOR PROBES", values: ON_UNSET, live: false },
     // Off by default; HARDWARE is being measured (crate::hwrt).
     Item { var: RT, label: "menu.setting.ray_tracing", values: &[("off", "menu.value.off"), ("software", "menu.option.ray_tracing.software"), ("hardware", "menu.option.ray_tracing.hardware")], live: false },
     // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
@@ -886,6 +889,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.fog_cap.help.1",
             "menu.setting.fog_cap.help.2",
             "",
+        ],
+        "DARNER_AMBIENT_AIR_PROBES" => [
+            "CAPS THE 3D AIR-PROBE VOLUME (CS_SHADEALPHA) INDOORS TO",
+            "REMOVE THE SKY-LIT BLUE/ORANGE DAY-ROOM VEIL WITHOUT RT.",
+            "4 IS DEFAULT; OFF KEEPS THE GAME'S OWN UNBOUNDED AIR.",
+        ],
+        "DARNER_AMBIENT_CLEAN" => [
+            "ON: NEAR SURFACES (<100M) USE SMOOTH ESTIMATED LIGHT SO",
+            "STALE PROBE TILES STOP GLOWING ON FACES, EYES AND HAIR.",
+            "OFF: KEEPS RAW PROBE MAX BLEND.",
         ],
         RT => [
             "menu.setting.ray_tracing.help.1",

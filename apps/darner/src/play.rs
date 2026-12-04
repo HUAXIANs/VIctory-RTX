@@ -166,9 +166,14 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_SPANS_QUICK", "1"),
     ("DARNER_SYNC_FINE", "1"),
     ("DARNER_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing
+    // Light without the title's ray tracing (VIctory-RTX spotless indoor GI stack)
     ("DARNER_AMBIENT", "0.8"),
     ("DARNER_AMBIENT_AIR", "1"),
+    ("DARNER_AMBIENT_AIR_PROBES", "4"),
+    ("DARNER_AMBIENT_CLEAN", "1"),
+    ("DARNER_AMBIENT_ONCE", "1"),
+    ("DARNER_AMBIENT_CHROMA_SCRUB", "1"),
+    ("DARNER_SHARED_PRESSURE", "1"),
     // (DARNER_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
     // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage

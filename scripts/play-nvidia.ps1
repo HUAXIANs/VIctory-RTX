@@ -1,4 +1,4 @@
-# Starts your own copy of the title on Darner with the settings tested on an RTX 4070 SUPER (Series X profile,
+﻿# Starts your own copy of the title on Darner with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -159,8 +159,23 @@ $settings = @{
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
     # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `darner play`.
     DARNER_TEXSPK_PASS_MS = '8'; DARNER_PASSES_HOT = '1'; DARNER_HELPER_PRIORITY = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
+    # Light without the title's ray tracing (VIctory-RTX v3.0.0 spotless indoor GI stack)
     DARNER_AMBIENT = '0.8'
+    DARNER_AMBIENT_AIR = '1'
+    DARNER_AMBIENT_AIR_PROBES = '4'
+    DARNER_AMBIENT_CLEAN = '1'
+    DARNER_AMBIENT_ONCE = '1'
+    DARNER_AMBIENT_CHROMA_SCRUB = '1'
+    DARNER_SHARED_PRESSURE = '1'
+    DARNER_SAMPLED_MARKS = '0'
+    DARNER_PAGE_BUFFERS = '3'
+    DARNER_HEAP_TWIN = '1'
+    DARNER_CBV_ALIGN = '1'
+    DARNER_WRITE_SITES = 'auto'
+    DARNER_NONCOHERENT_NO_BACK = '1'
+    DARNER_TITLE_AFFINITY = 'free'
+    DARNER_DLSS_WINDOW_HOLD = '1'
+    DARNER_EXACT64 = '71883e40620a567a+7168dd781ca7efb9'
     # Pixel programs keep the console's early depth test
     DARNER_EARLY_DEPTH = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。

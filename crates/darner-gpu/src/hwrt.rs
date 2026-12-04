@@ -3901,7 +3901,12 @@ impl HwRtManager {
                 }
                 let plan = {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                    // Only refit against BLASes already submitted to the GPU (`self.shown`),
+                    // never unsubmitted recording-time entries from parallel worker threads
+                    // whose build list may not have executed yet (MiniVI #382). Lock order: after `as_map`.
+                    let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
+                        && shown.get(&pb.source_va).is_some_and(|s| s.gpu_va == src_entry.gpu_va)
                         && src_entry.kind == AsKind::Blas
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
@@ -4054,7 +4059,12 @@ impl HwRtManager {
         let update = b.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32 != 0;
         if update && b.source_va != 0 && blas_refit_enabled() {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-            if map.get(&b.source_va).is_some_and(|e| e.kind == AsKind::Blas && e.allow_update) {
+            let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+            if map.get(&b.source_va).is_some_and(|e| {
+                e.kind == AsKind::Blas
+                    && e.allow_update
+                    && shown.get(&b.source_va).is_some_and(|s| s.gpu_va == e.gpu_va)
+            }) {
                 return BlasJob::Refit;
             }
         }

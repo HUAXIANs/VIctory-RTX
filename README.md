@@ -1,6 +1,17 @@
-<p align="center"><img src="docs/darner-logo.png" alt="Darner" width="260"></p>
+<p align="center"><img src="docs/darner-logo.png" alt="VIctory-RTX v3.0.0" width="260"></p>
 
-# Darner
+# VIctory-RTX v3.0.0 (Darner + RTX 5070 Ti Edition)
+
+> **[中文文档 (README.zh-CN.md)](README.zh-CN.md)** · **[Latest Release (`v3.0.0`)](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)**
+>
+> **VIctory-RTX v3.0.0** rebases onto **`Darner` (`9ad92827`, official continuation of `VIctory-NVIDIA` past `v2026.12.02.02` & CodeFloe PR #380)** and absorbs 6 additional verified cross-fork upgrades from **`ScarlettPort`**, **`cool_fox`**, and **`Androtim/MiniVI`** (all GPL-3.0-or-later, credited in full):
+> - **Darner core leap (+385 commits over v2.0.0):** `DARNER_HEAP_TWIN=1` + 256-byte `DARNER_CBV_ALIGN=1` + `DARNER_WRITE_SITES=auto` (**+15–18% native FPS**), `DARNER_PAGE_BUFFERS=3` (**−2.7–2.9 GB virtual commit / −2 GB shared GPU memory**), `DARNER_SAMPLED_MARKS=0`, `DARNER_RDNA_FLOAT=15` (native `FMax`/`FMin`/`v_med3`/`v_mul_legacy`/`v_fract`), `DARNER_GPU_RO_SKIP=1`, `DARNER_DLSS_WINDOW_HOLD=1` (prevents DLSS 56 GB VA reservation from colliding with the title heap), `DARNER_EXACT64` reflection temporal resolves, **HW RT 2.3× faster** (DRED off by default) with deferred BLAS black-wall & clothes-stretch fixes, and automatic `VICTORY_*` → `DARNER_*` env/settings migration.
+> - **Spotless Indoor Lighting Stack (`DARNER_AMBIENT_AIR_PROBES=4`, `DARNER_AMBIENT_CLEAN=1`, `DARNER_AMBIENT_ONCE=1`, `DARNER_AMBIENT_CHROMA_SCRUB=1`):** bounds `CS_ShadeAlpha` 3D air probes (`ScarlettPort #843`), eliminates near-surface glowing face/eye probe tiles (`cool_fox #151`), and ties mirror mask/sky draws to the logical title frame (`ScarlettPort #839`), all exposed in the **F1** Lighting menu.
+> - **2026-12-03 Stability & Shader Optimizations (`Androtim/MiniVI`):** GPU-submitted `self.shown` BLAS refit safety guard (`#382`), `HostHeap::drop` deferred flip queue purge (`#376`), and `promote_float_phis` bitcode optimization pass (`#311`) eliminating loop-carried `f32 ↔ i32` bitcast PHI webs.
+
+---
+
+# Darner (Upstream Base)
 
 **Darner is an emulator for Xbox Series X|S games on Windows PCs.** It runs a game's own code
 natively and emulates the console's system and graphics, from files **you** supply. It is in
