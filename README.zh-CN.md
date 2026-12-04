@@ -1,10 +1,33 @@
-# VIctory-RTX v3.1.0（中文说明）
+# VIctory-RTX v4.1.0（中文说明）
 
 > **[English README](README.md)** · **[最新 Release 下载](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)** · 本仓库**不包含任何游戏文件、密钥或 NVIDIA/AMD 专有 DLL**，所有代码遵循 GPL-3.0-or-later 开源协议，完整保留上游提交与作者署名。
 
-**VIctory-RTX v3.1.0** 在 `v3.0.0`（`Darner 9ad92827` + 零室内频闪光照栈 + `MiniVI #382/#376/#311`）的基础上，专攻**室内镜面/高光过曝抑制**、**原生帧率提升**与**消除间歇性卡顿**，所有合入项均经过 **RTX 5070 Ti Laptop 12 GB + Windows 11（26300）热缓存实机 A/B 测量与 GPU 原始后缓冲肉眼核验**（经实测负优化的 `DARNER_SCRATCH_CARD=1` 与 `DARNER_STREAM_RETIRE=1` 已主动剔除）：
+**VIctory-RTX v4.1.0** 基于最新上游 **`Darner v2026.12.03.02`（`e3dc83a1`）** 重构，融合全网 12 月最新高帧率、零编译卡顿与 Windows 虚拟内存防爆成果，并**100% 完整恢复 `v3.1.0` 无瑕画质**（已通过 RTX 5070 Ti Laptop 12 GB + Windows 11 26300 实机 PNG 抓帧、`DARNER_FLICKER_DETECT=1` 闪烁检测与 Release 稳态帧率验证）：
 
-## v3.1.0 新增核心改进
+## v4.1.0 新增核心突破
+
+### 1. 完整恢复 `v3.1.0` 无瑕画质（零黑方块、零天空接缝、满级清晰贴图、零闪烁）
+- **恢复 32-lane NVIDIA 分块阴影与毛发阴影折叠（`crates/darner-shader/src/emit/mod.rs`）**：将 `UNFOLDED_BY_DEFAULT` 还原为 `&["lightAtlas"]`，解决上游 PR #76 展开 `CS_ShadowRenderTiled*` 与 `CS_GenerateShadowMasks_HairOnly` 在无硬件光追的 NVIDIA 显卡上导致的地面 16×16 黑色阴影方块、天空斜线断层与毛发阴影异常。
+- **Windows 稀疏临时文件承载物理页 + 满血 6,236 MiB 流式纹理堆（`crates/darner-hle/src/modules/xmem.rs`，`DARNER_XMEM_PAGE_FILES=1`）**：物理页不再占用 Windows 分页提交，彻底告别 `0x8007000E` OOM 的同时，无需再把 Series X 流式纹理堆压缩到 `2048 MiB`，全面恢复衣服、木纹、墙漆、植被的满级 Mip-0 锐利细节。
+- **恢复安全默认项（`ambient.rs`、`descriptor/host.rs`、`host/rec.rs`、`play.rs`）**：`DARNER_AMBIENT_CELL_FOLLOW=1.0`（消除转镜头时 64×36 屏幕空间 GI 拖影）、`DARNER_AMBIENT_ALPHA=0`、默认不透明 `0x80` 占位纹理（防止透明/镂空贴图流式加载瞬间穿洞）、`DARNER_JOIN_BARRIERS` 改为显式开启（默认关闭，防止隐式丢弃 RT/深度屏障）。
+
+### 2. 全面保留高帧率与零着色器编译卡顿引擎
+- **NVIDIA 原生浮点降级（`DARNER_HOST_FLOAT=1`）**：经 2,925 组用例位级精确验证，加速光照与分块着色器。
+- **12 GB GDDR7 显存缓冲解锁（`DARNER_CARD_BUFFERS_MB=2600–3200` + `DARNER_CARD_ALL=1`）**：突破默认 512 MiB 上限，把热点顶点/蒙皮/常量缓冲留在 GDDR7（实测原生帧率 **+27%**）。
+- **异步音频线程卸载（`DARNER_APU_ASYNC=1` 4 线程 Opus + `DARNER_DSP_ASYNC=1` 2 线程卷积）**、**`NameGate` 精确管线库锁**、**跳过无等待合并切分（`queue/behind.rs`）**、**WC 元数据影子缓冲 + View Heap 禁止创建 Sampler 防护**、**冗余 `Batch::refreshes` 跳过**。
+- **分级防卡管线与无限 `DXCache` 配合**：屏幕/GI/计算/角色管线全额等待不丢画，已预热世界管线在 40 ms 窗口内首帧直出，配合 NVIDIA 控制面板全局着色器缓存设为「无限制」，全程移动零编译卡顿。
+
+### 3. RTX 5070 Ti Laptop（12 GB）实机验证数据（Series X 1440p DLSS Balanced + Blackwell MFG 3x）
+| 实测指标（重负载 10,000+ draws 户外阳台/码头） | `v4.0.1`（画质异常版） | **`VIctory-RTX v4.1.0`（完整画质版）** | 结论 |
+| --- | :---: | :---: | :--- |
+| 原生稳态基帧 | `12.99 fps` | **`15.99–17.0 fps`** | **反超 +23%**（MFG 3x 实显 **50–51 fps**，室内/街道 **60+ fps**） |
+| 稳态帧时 p50 / p95 / p99 | `71.5 ms` / — | **`58.7–60.9` / `61.8–62.6` / `66.9–70.1 ms`** | 帧时高度平滑 |
+| `>100 ms` 尖刺 / 管线等待（`pipe_wait_ms`） | 偶发 / `16.9 ms` | **`0` 次 / `0.00 ms`** | 零编译卡顿 |
+| 闪烁与丢帧检测（`DARNER_FLICKER_DETECT=1`） | 黑块 + 糊贴图 | **`flicker=0` / `black=0` / `frozen=0` / `dropped=0`** | 完整恢复 `v3.1.0` 画质 |
+
+---
+
+## v3.1.0 核心改进（全部保留）
 
 ### 1. 彻底压制室内镜面与高光刺眼反光（几乎零 GPU 开销，零绿/紫车副作用）
 - **高光反射探针清洗 + 限幅（`crates/darner-gpu/src/ambient.rs`）**：在 `reflect_light` 与 `bound_light` 中补齐与漫反射一致的洋红/电蓝/高饱和异常色探针清洗与 `#ifdef CLEAN` 亮度上限（`min(found, 1.5)`），并修复 `without_depth` 仅传 12 个根常量导致 `chroma_scrub` 未送达 `bound_light` 的上游缺陷，彻底根治过去开启 `DARNER_AMBIENT_SPECULAR` 时整车变绿/变紫的问题。
