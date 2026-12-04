@@ -1,10 +1,35 @@
-# VIctory-RTX v3.0.0（中文说明）
+# VIctory-RTX v3.1.0（中文说明）
 
 > **[English README](README.md)** · **[最新 Release 下载](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)** · 本仓库**不包含任何游戏文件、密钥或 NVIDIA/AMD 专有 DLL**，所有代码遵循 GPL-3.0-or-later 开源协议，完整保留上游提交与作者署名。
 
-**VIctory-RTX v3.0.0** 全面换底至截至 **2026-12-03** 的 Windows NVIDIA 生态旗舰续作 **`Darner`**（`9ad92827`，`VIctory-NVIDIA` 官方续作 `v2026.12.02.02` + 后续 ~45 个 PR 至 CodeFloe `#380`，较 v2.0.0 前进 **385 个提交**），并在其上融合了 **6 项 `Darner` 尚未包含的社区实测突破**（来自 `ScarlettPort`、`cool_fox`、`Androtim/MiniVI`）：
+**VIctory-RTX v3.1.0** 在 `v3.0.0`（`Darner 9ad92827` + 零室内频闪光照栈 + `MiniVI #382/#376/#311`）的基础上，专攻**室内镜面/高光过曝抑制**、**原生帧率提升**与**消除间歇性卡顿**，所有合入项均经过 **RTX 5070 Ti Laptop 12 GB + Windows 11（26300）热缓存实机 A/B 测量与 GPU 原始后缓冲肉眼核验**（经实测负优化的 `DARNER_SCRATCH_CARD=1` 与 `DARNER_STREAM_RETIRE=1` 已主动剔除）：
 
-## v3.0.0 核心升级
+## v3.1.0 新增核心改进
+
+### 1. 彻底压制室内镜面与高光刺眼反光（几乎零 GPU 开销，零绿/紫车副作用）
+- **高光反射探针清洗 + 限幅（`crates/darner-gpu/src/ambient.rs`）**：在 `reflect_light` 与 `bound_light` 中补齐与漫反射一致的洋红/电蓝/高饱和异常色探针清洗与 `#ifdef CLEAN` 亮度上限（`min(found, 1.5)`），并修复 `without_depth` 仅传 12 个根常量导致 `chroma_scrub` 未送达 `bound_light` 的上游缺陷，彻底根治过去开启 `DARNER_AMBIENT_SPECULAR` 时整车变绿/变紫的问题。
+- **消除 `Role::Miss` 每帧 3,318 万次冗余 GPU 循环**：当 `DARNER_AMBIENT` 启用时，反射通道直接复用 `Role::Resolve` 每帧已生成的室内探针 `points`（仍使用当帧精确深度计算法线与反射方向），将 `DARNER_AMBIENT_SPECULAR` 的 GPU 开销从 **`~5.5 ms` 降至 `~0.35 ms`**。
+- **开箱默认均衡反光 + F1 实时可调**：默认开启 `DARNER_AMBIENT_SPECULAR=0.55,0.08`、`DARNER_AMBIENT_SPECULAR_BOUND=1` 与 `DARNER_MIRROR_AMBIENT=0.6`，并在 **F1 → LIGHTING** 菜单新增 **`MIRROR BRIGHTNESS`** 与更新后的 **`REFLECTION ESTIMATE`** 选项。
+
+### 2. 全面打通 CPU 瓶颈与稳帧（实机热缓存 A/B 实测）
+- **录制线程全链路去全局锁（`Androtim/MiniVI #331` + `DARNER_SHAPE_CACHE=1`）**：引入 128 字节对齐 16 分片可重入 `ReadMostly<T>` 替换 `VIEWS`/`BUFFERS`/`LOOSE` 全局锁、线程本地 `PLACED_SEEN` 缓存（绑定 `HOST_WRITTEN_GEN` 代号，确保角色妆容/胡须烘焙零脏读），并默认开启 `DARNER_SHAPE_CACHE=1`。
+- **无光追时跳过全部无效 BVH CPU 构建（`readmet3xt-lab/foxhound #418`，`DARNER_BVH_STUB=1`）**：保留 `PrebuildInfo` 与构造/析构，跳过无用的构建/拷贝/复原/校验调用，每帧直接消掉约 **2,600 次无效绘制/派发与 15,500 次录制调用**；开启硬件/软件光追时自动让位。
+- **原生 AVX2/FMA/BMI2 指令集编译（`-C target-cpu=x86-64-v3`）** 与 **CUDA 启动前预热（`VIctory-SandBar 0fd6d571`，`DARNER_CUDA_PRELOAD=1`）**：Streamline 阶段 16 ms 完成 `cuInit(0)`，`slSetD3DDevice` 期间占用游戏地址窗口 **`0 MB`**。
+- **12 GB 显卡帧生成显存防爆优化**：配合 `DARNER_TITLE_PRIORITY_MAX=0` 与帧生成时的 `DARNER_TEXTURE_ROOM_PERCENT=80` + `DARNER_FRAMEGEN_ROOM_RESERVE=1`，避免纹理挤占 DLSS FG 显存触发共享内存抖动。
+
+### 3. RTX 5070 Ti Laptop（12 GB）热缓存实机 A/B 实测数据（Series X 1440p DLSS Quality，关闭帧生成测真实原生帧）
+| 实测指标（重场景 5,000+ draws 室内 25 秒稳态） | 对照组（v3.0 开关） | **VIctory-RTX v3.1.0** | 变化 |
+| --- | ---: | ---: | ---: |
+| 录制线程每帧调用 / 累计 CPU（`DARNER_THIN`） | `55,975` 次 / `312.7 ms` | **`39,692` 次 / `216.2 ms`** | **−29% 调用 / −31% CPU** |
+| 提交线程 `preparing` 耗时 | `42.9–47.2 ms` | **`34.0–38.3 ms`** | **−8.9 ms/帧** |
+| 提交锁等待（`waiting for submission lock`） | `7.8–8.2 ms` | **`3.4–3.6 ms`** | **−58%** |
+| 原生平均帧率 / 峰值（重室内 5k draws） | `19.24 fps` / `19.2` | **`20.44 fps` / `22.1`**（普通室内 `25.1 fps`） | **+6.2% 均值 / +15% 峰值**（FG 2x 约 41–50 fps） |
+| 25 秒内 `>50 ms` 卡顿帧数 | `353` 帧 | **`215` 帧**（关反射 `161` 帧） | **−39%（最高 −54%）** |
+| 虚拟提交内存 / 共享 GPU 内存 / 独立显存 | `26.07 GB` / `4.68 GB` / `9.87 GB` | **`24.37 GB` / `3.60 GB` / `9.33 GB`** | **−1.70 GB 提交 / −1.08 GB 共享** |
+
+---
+
+## v3.0.0 底层基线（全部保留）
 
 ### 1. 完整吸收 `Darner`（`v2026.12.02.02+`）核心性能与光追飞跃
 - **原生渲染提速 +15–18%**：默认启用 GPU-twin 图形堆（`DARNER_HEAP_TWIN=1`）、256 字节常量对齐（`DARNER_CBV_ALIGN=1`）、热点写监视（`DARNER_WRITE_SITES=auto`）、索引化缓冲查找（`DARNER_FIND_INDEX=1`）、关闭高开销采样原子标记（`DARNER_SAMPLED_MARKS=0`）、全套原生浮点降级（`DARNER_RDNA_FLOAT=15`）及跳过 GPU 只读区每帧回拷（`DARNER_GPU_RO_SKIP=1`）。
@@ -27,7 +52,7 @@
 ## 快速上手
 
 ### 方式一：单文件 `darner.exe`（推荐）
-1. 从本仓库 [Releases](https://github.com/HUAXIANs/VIctory-RTX/releases/latest) 下载 `VIctory-RTX-v3.0.0-win64.zip` 并解压。
+1. 从本仓库 [Releases](https://github.com/HUAXIANs/VIctory-RTX/releases/latest) 下载 `VIctory-RTX-v3.1.0-win64.zip` 并解压。
 2. 将 `darner.exe` 放到你自己合法拥有的 Xbox Series `1.0.2.1` 游戏目录（与 `game_scarlett_master.exe` 同级）。
 3. 双击 `darner.exe` 启动（首次运行可按提示自动从 NVIDIA 官方 GitHub 下载约 70 MB 的 Streamline DLSS / MFG 组件；原有 `VICTORY_*` 配置和存档自动继承）。
 4. 进游戏后按 **F1** 打开设置菜单，**F3** 开关精简性能面板，**F2** 开关瓶颈提示。
@@ -48,7 +73,9 @@ cargo run --release --manifest-path xtask/Cargo.toml -- policy
 ## 开源致谢（GPL-3.0-or-later）
 - **Marvisak / VIctory** — 原始 Xbox Series 兼容层与着色器重编译器
 - **TrustNo1-Coder / Darner (原 VIctory-NVIDIA)** — Windows NVIDIA 主线基底（`v2026.12.02.02+`、GPU-twin 堆、Page Buffers Mode 3、DXR 1.1 去 DRED 提速、DLSS 地址窗口保护、抗锯齿 F1/F3 界面）
-- **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)** — `#382` 光追 BLAS Refit 防崩、`#376` `HostHeap::drop` 队列清理、`#311` DXIL Bitcode `f32` PHI 提升
+- **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)** — `#331` 无锁分片表与线程本地贴图缓存、`#382` 光追 BLAS Refit 防崩、`#376` `HostHeap::drop` 队列清理、`#311` DXIL Bitcode `f32` PHI 提升
 - **ZigZagBoi1 / ScarlettPort (`letstalkaboutdune`)** — `#843` 空气探针封顶与 `#839` 镜面逻辑帧同步
 - **[DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox) (`NoLogicAlan`)** — `#151` 近表面洁净探针与限幅
-- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** — GPU 只读跳回拷与原生浮点降级思路
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** — `#418` 无光追 BVH 构建跳过（`DARNER_BVH_STUB`）、GPU 只读跳回拷与原生浮点降级思路
+- **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)** — CUDA 启动前预热（`DARNER_CUDA_PRELOAD`）
+- **[KyleS98/VIctory-Neo](https://github.com/KyleS98/VIctory-Neo)** — `x86-64-v3` 原生向量化编译与室内反射分析

@@ -158,15 +158,20 @@ $settings = @{
     DARNER_HEAP_SYNC_AT_SUBMIT = '1'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
     # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `darner play`.
-    DARNER_TEXSPK_PASS_MS = '8'; DARNER_PASSES_HOT = '1'; DARNER_HELPER_PRIORITY = '1'
-    # Light without the title's ray tracing (VIctory-RTX v3.0.0 spotless indoor GI stack)
+    DARNER_TEXSPK_PASS_MS = '8'; DARNER_PASSES_HOT = '1'; DARNER_HELPER_PRIORITY = '1'; DARNER_TITLE_PRIORITY_MAX = '0'
+    # Light without the title's ray tracing (VIctory-RTX v3.1.0 spotless indoor GI & tame specular/mirror stack)
     DARNER_AMBIENT = '0.8'
     DARNER_AMBIENT_AIR = '1'
     DARNER_AMBIENT_AIR_PROBES = '4'
     DARNER_AMBIENT_CLEAN = '1'
     DARNER_AMBIENT_ONCE = '1'
     DARNER_AMBIENT_CHROMA_SCRUB = '1'
+    DARNER_AMBIENT_SPECULAR = '0.55,0.08'
+    DARNER_AMBIENT_SPECULAR_BOUND = '1'
+    DARNER_MIRROR_AMBIENT = '0.6'
     DARNER_SHARED_PRESSURE = '1'
+    DARNER_BVH_STUB = '1'
+    DARNER_SHAPE_CACHE = '1'
     DARNER_SAMPLED_MARKS = '0'
     DARNER_PAGE_BUFFERS = '3'
     DARNER_HEAP_TWIN = '1'

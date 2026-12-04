@@ -81,6 +81,25 @@ fn free_runs(query: impl Fn(usize) -> Option<(usize, usize, bool)>) -> Vec<(usiz
     out
 }
 
+/// The bytes currently free in the title's address window `[4 GiB, 2^37)`.
+#[cfg(windows)]
+pub(crate) fn free_bytes() -> usize {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let query = |at: usize| {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space into a structure of ours.
+        let n = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        (n != 0).then_some((info.BaseAddress as usize, info.RegionSize, info.State == MEM_FREE))
+    };
+    free_runs(query).into_iter().map(|(_, len)| len).sum()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn free_bytes() -> usize {
+    0
+}
+
 #[cfg(windows)]
 fn reserve_free_runs() -> (Vec<usize>, usize) {
     use std::ffi::c_void;

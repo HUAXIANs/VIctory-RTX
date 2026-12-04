@@ -211,8 +211,9 @@ fn page_of(var: &str) -> &'static str {
     match var {
         X_RES | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
-        | "DARNER_AMBIENT_AIR" | "DARNER_AMBIENT_AIR_PROBES" | "DARNER_AMBIENT_CLEAN" | "DARNER_WATER_LIGHT"
-        | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
+        | "DARNER_MIRROR_AMBIENT" | "DARNER_AMBIENT_AIR" | "DARNER_AMBIENT_AIR_PROBES"
+        | "DARNER_AMBIENT_CLEAN" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT"
+        | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
@@ -575,7 +576,8 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_AMBIENT", label: "menu.setting.light_estimate", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "menu.value.off")], live: false },
     Item { var: "DARNER_SHADOW_LIFT", label: "menu.setting.gray_shadow_lift", values: &[("0", "menu.option.gray_shadow_lift.0"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "menu.option.gray_shadow_lift.0_3")], live: true },
     Item { var: "DARNER_PROBE_NEUTRAL", label: "menu.setting.neutral_probe_light", values: &[("0.3", "menu.value.on"), ("0", "menu.value.off")], live: false },
-    Item { var: "DARNER_AMBIENT_SPECULAR", label: "menu.setting.reflection_estimate", values: ON_UNSET, live: false },
+    Item { var: "DARNER_AMBIENT_SPECULAR", label: "menu.setting.reflection_estimate", values: &[("0.55,0.08", "BALANCED (DEFAULT)"), ("0.8,0.1", "BRIGHT"), ("1", "FULL"), ("", "menu.value.off")], live: false },
+    Item { var: "DARNER_MIRROR_AMBIENT", label: "MIRROR BRIGHTNESS", values: &[("0.6", "0.6 (DEFAULT)"), ("0.4", "0.4 (SOFT)"), ("0.8", "0.8"), ("1", "1.0 (BRIGHT)"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_AMBIENT_AIR", label: "menu.setting.fog_cap", values: &[("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "menu.value.none")], live: false },
     Item { var: "DARNER_AMBIENT_AIR_PROBES", label: "AIR PROBE VEIL CAP", values: &[("4", "4 (DEFAULT)"), ("2", "2"), ("1", "1"), ("0", "OFF")], live: false },
     Item { var: "DARNER_AMBIENT_CLEAN", label: "CLEAN INDOOR PROBES", values: ON_UNSET, live: false },
@@ -881,9 +883,14 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.neutral_probe_light.help.3",
         ],
         "DARNER_AMBIENT_SPECULAR" => [
-            "menu.setting.reflection_estimate.help.1",
-            "menu.setting.reflection_estimate.help.2",
-            "menu.setting.reflection_estimate.help.3",
+            "REPLACES RAW SKY GLARE IN INDOOR REFLECTIONS WITH CLEAN",
+            "ROOM LIGHT (PROBES SCRUBBED). BALANCED IS DEFAULT;",
+            "OFF RESTORES RAW SKY REFLECTIONS.",
+        ],
+        "DARNER_MIRROR_AMBIENT" => [
+            "CONTROLS ADDITIVE ROOM LIGHT INSIDE MIRRORS WITHOUT RT.",
+            "LOWER (0.4-0.6) PREVENTS OVERBRIGHT MIRROR GLARE;",
+            "1.0 IS FULL BRIGHTNESS, OFF LEAVES ONLY DIRECT LIGHT.",
         ],
         "DARNER_AMBIENT_AIR" => [
             "menu.setting.fog_cap.help.1",
