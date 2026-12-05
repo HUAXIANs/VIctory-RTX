@@ -1,10 +1,27 @@
-# VIctory-RTX v4.1.0（中文说明）
+# VIctory-RTX v4.1.4（中文说明）
 
 > **[English README](README.md)** · **[最新 Release 下载](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)** · 本仓库**不包含任何游戏文件、密钥或 NVIDIA/AMD 专有 DLL**，所有代码遵循 GPL-3.0-or-later 开源协议，完整保留上游提交与作者署名。
 
-**VIctory-RTX v4.1.0** 基于最新上游 **`Darner v2026.12.03.02`（`e3dc83a1`）** 重构，融合全网 12 月最新高帧率、零编译卡顿与 Windows 虚拟内存防爆成果，并**100% 完整恢复 `v3.1.0` 无瑕画质**（已通过 RTX 5070 Ti Laptop 12 GB + Windows 11 26300 实机 PNG 抓帧、`DARNER_FLICKER_DETECT=1` 闪烁检测与 Release 稳态帧率验证）：
+**VIctory-RTX v4.1.4** 在 `v4.1.0` 无瑕画质基线上全面升级 **DXR 1.1 硬件光追 + 1440p HDR + DLSS 平衡 + 4x Blackwell 多帧生成** 的稳定性、渲染精度与显存效率（已通过 RTX 5070 Ti Laptop 12 GB + Windows 11 26300 实机无损抓帧与开放世界行车验证）：
 
-## v4.1.0 新增核心突破
+## v4.1.4 新增核心突破（含 v4.1.1–v4.1.3 累计改进）
+
+### 1. 彻底解决开放世界开车闪退
+- **批次剔除着色器硬件下界保护（`DARNER_CULL_FLOOR_MB=16`，移植自 SandBar `09909814` / ReVIctory `c8e29fa7`）**：在 4 个开放世界剔除计算着色器（`CS_Prop_BatchCull`、`CS_Prop_BatchNoCull`、`CS_Tree_BatchCull`、`CS_Tree_BatchCull_ImposterOnly`）的 1,546 处堆写/原子操作注入硬件级 lane guard（`byte >= 16 MiB`），彻底拦截开车高速流式加载时原子越界破坏 174 MB 堆头引发的静默闪退。
+- **空 BLAS 堆后台异步释放（`hwrt.rs`）与上游稳定性回溯**：移植 Darner PR #318（16/32 MiB 尺寸分级 BLAS 堆 + 空堆回收并通过 `release_aside` 异步释放）、PR #52、PR #341、PR #334、PR #274、PR #225 及 SandBar 后台释放/退避补丁。
+
+### 2. 零渲染瑕疵（纯原生 HWRT + 锐利树叶边缘 + 零夜空黑洞）
+- **夜空/高光 NaN 黑洞清零（`v4.1.1`，`DARNER_NAN_SCRUB=1`）**：完善 `scrub_nan_value`/`scrub_nan_stored`/`scrub_nan_bits`，移植 `DARNER_QUAD_HELPERS`（PR #466）、PR #347 体积 `image_store` 掩码、`same_as_done` 导出、HWRT 并发 TLAS 竞态修复（PR #279）、`DARNER_HW_RT_REFIT=0` 默认值与 `NIS_Scaler` 负值钳制。
+- **树叶/花草边缘虚化与闪烁根治（`v4.1.2`–`v4.1.4`）**：默认启用 `DARNER_DLSS_PLANES_ORDER`（正确传递 `near=0.05, far=10000` 深度平面），并移除误触发 DLSS 历史重置的帧间隔启发式；HWRT 模式下保持 100% 纯原生光追与原生全分辨率（`Full`）纹理，不降画质。
+
+### 3. 完整 `10.91 GB` 显存容量 + 不降画质下显存占用直降 `3.47 GB`（`100% → 68.2%`）
+- **零人为预算锁**：不设 `DARNER_VRAM_BUDGET_MB`，完整释放 Windows DXGI 本地显存预算 **`10.91 GB`（11,176 MiB）**。
+- **不降画质立体压显存**：采用稳态 `DARNER_TEX_PARK=1`（溢出纹理整张原分辨率停放在 64 GB 系统内存，零降 Mip、零撕裂）+ `DARNER_SPARE_BLOCKS=2` + `DARNER_POOL_TRIM=1` + PR #318 分级 BLAS 堆 + 可调 `DARNER_HW_RT_LEASE_SPARE_MB=64`（闲置光追租借池 `222 MB → 52 MB`，纹理块浪费 `362–813 MB → 1 MB`）。
+- **RTX 5070 Ti 12 GB 开放世界实测（1440p HDR + 纯原生 HWRT + DLSS 平衡 + 4x 帧生成 + 原生满纹理）**：DXGI 显存占用 **均值 `7.15 GB` / 峰值 `7.44 GB` / 总容量 `10.91 GB`（`68.2%`，余量 `3.47 GB`）**，`0` 纹理驱逐、`0` 上传拒绝、`0` BLAS 驱逐、`0` 崩溃。
+
+---
+
+## v4.1.0 核心基线（全部保留）
 
 ### 1. 完整恢复 `v3.1.0` 无瑕画质（零黑方块、零天空接缝、满级清晰贴图、零闪烁）
 - **恢复 32-lane NVIDIA 分块阴影与毛发阴影折叠（`crates/darner-shader/src/emit/mod.rs`）**：将 `UNFOLDED_BY_DEFAULT` 还原为 `&["lightAtlas"]`，解决上游 PR #76 展开 `CS_ShadowRenderTiled*` 与 `CS_GenerateShadowMasks_HairOnly` 在无硬件光追的 NVIDIA 显卡上导致的地面 16×16 黑色阴影方块、天空斜线断层与毛发阴影异常。

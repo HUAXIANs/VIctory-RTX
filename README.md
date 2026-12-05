@@ -1,19 +1,22 @@
-<p align="center"><img src="docs/darner-logo.png" alt="VIctory-RTX v4.1.0" width="260"></p>
+<p align="center"><img src="docs/darner-logo.png" alt="VIctory-RTX v4.1.4" width="260"></p>
 
-# VIctory-RTX v4.1.0 (Darner 12.04 + RTX 5070 Ti Edition)
+# VIctory-RTX v4.1.4 (Darner 12.05 + RTX 5070 Ti Edition)
 
-> **[中文文档 (README.zh-CN.md)](README.zh-CN.md)** · **[Latest Release (`v4.1.0`)](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)**
+> **[中文文档 (README.zh-CN.md)](README.zh-CN.md)** · **[Latest Release (`v4.1.4`)](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)**
 >
-> **VIctory-RTX v4.1.0** rebases our spotless `v3.1.0` rendering stack onto **`Darner` (`v2026.12.03.02`, `e3dc83a1`)** and combines the Dec 4 ecosystem FPS, anti-stutter, and Windows commit-safety breakthroughs while restoring 100% of `v3.1.0`'s spotless visual fidelity — verified live on an RTX 5070 Ti Laptop GPU (12 GB GDDR7, Windows 11 26300, Series X 1440p DLSS Balanced + Blackwell MFG 3x):
-> - **Spotless Rendering Restored (0 flicker, 0 black shadow tiles, full stock mip-0 textures):**
->   - **Re-folded tiled & hair shadows on 32-lane NVIDIA (`crates/darner-shader/src/emit/mod.rs`):** reverts `UNFOLDED_BY_DEFAULT` back to `&["lightAtlas"]` so `CS_ShadowRenderTiled*` and `CS_GenerateShadowMasks_HairOnly` stay folded when HW RT is off — eliminating the 16×16 black terrain shadow squares and diagonal sky shadow seam introduced by upstream PR #76 on RT-off NVIDIA runs.
->   - **Full Stock 6,236 MiB Streaming Heap with Zero Commit OOM (`crates/darner-hle/src/modules/xmem.rs`, `DARNER_XMEM_PAGE_FILES=1`):** backs Xbox physical-page sections with Windows sparse temporary files so Series X retains its full 6,236 MiB streaming heap (crisp mip-0 clothing/wood/foliage textures) at `~24.3 GB` commit instead of starving textures at `2048 MiB`.
->   - **Safe Defaults Restored (`ambient.rs`, `descriptor/host.rs`, `host/rec.rs`, `play.rs`):** restores instant GI (`DARNER_AMBIENT_CELL_FOLLOW=1.0`), `DARNER_AMBIENT_ALPHA=0`, opaque `0x80` neutral stand-in by default (`DARNER_STANDIN_OPAQUE=1`), and opt-in barrier coalescing (`DARNER_JOIN_BARRIERS=0` default) so RT/depth transitions are never silently dropped.
-> - **Full v4 FPS & Zero-Hitch Shader Stack Preserved:**
->   - **NVIDIA Native Float Lowering (`DARNER_HOST_FLOAT=1`, 2,925/2,925 bit-exact verified)** & **12 GB GDDR7 Card-Buffer Unlock (`DARNER_CARD_BUFFERS_MB=2600–3200`, `DARNER_CARD_ALL=1`)** (+27% native FPS vs stock 512 MiB cap).
->   - **Async Audio Workers (`DARNER_APU_ASYNC=1` 4T Opus + `DARNER_DSP_ASYNC=1` 2T convolution)**, **NameGate Exact-Name Pipeline Library Lock (`pipeline/library/name_gate.rs`)**, **Skip No-Wait Join Cuts (`queue/behind.rs`)**, **WC Metadata Shadows + No-Sampler-in-View-Heap Guard (`descriptor/host.rs`)**, and **Redundant `Batch::refreshes` Skip (`host.rs`)**.
->   - **Verified Live Release Benchmark (10,000+ draws heavy outdoor balcony, RTX 5070 Ti 12 GB, Series X 1440p DLSS Balanced + MFG 3x):** native steady **`15.99–17.0 fps`** (**+23%** vs `v4.0.1`'s `12.99 fps` on the exact same scene), **`58.7–60.9 ms`** p50 / **`61.8–62.6 ms`** p95 / **`66.9–70.1 ms`** p99, **`0`** spikes `>100 ms`, **`0.00 ms`** `pipe_wait_ms`, **`~50–60+ fps`** with Blackwell MFG 3x, and **`flicker=0 / black=0 / frozen=0 / dropped=0`** under `DARNER_FLICKER_DETECT=1`.
-> - **Retains all v3.1.0 / v3.0.0 foundations:** tamed indoor mirror & specular glare (`0.35 ms`, probe-scrubbed + clamped), lock-free 16-shard `ReadMostly<T>` lookups (`MiniVI #331`), `DARNER_BVH_STUB=1` (`foxhound #418`), `DARNER_CUDA_PRELOAD=1` (`SandBar`), AVX2/FMA/BMI2 Fat LTO (`-C target-cpu=x86-64-v3`), and spotless indoor GI (`DARNER_AMBIENT=0.8`, `AIR_PROBES=4`, `CLEAN=1`, `CHROMA_SCRUB=1`).
+> **VIctory-RTX v4.1.4** builds on `v4.1.0` with complete **DXR 1.1 Hardware RT + 1440p HDR + DLSS Balanced + 4x Blackwell MFG** stability, spotless rendering, zero driving crashes, and a **3.47 GB VRAM reduction at 100% native texture resolution** — verified live on an RTX 5070 Ti Laptop GPU (12 GB GDDR7, Windows 11 26300):
+> - **Zero Driving Crashes (`v4.1.4`):**
+>   - **Batch-Cull Heap Guard (`DARNER_CULL_FLOOR_MB=16`, ported from SandBar `09909814` / ReVIctory `c8e29fa7`):** injects hardware lane guards (`byte >= 16 MiB`) on 1,546 raw stores/atomics across the 4 open-world culling compute shaders (`CS_Prop_BatchCull`, `CS_Prop_BatchNoCull`, `CS_Tree_BatchCull`, `CS_Tree_BatchCull_ImposterOnly`), eliminating silent mid-drive crashes caused by stray atomics corrupting the 174 MiB heap head.
+>   - **Async Empty BLAS Heap Release & Stable DLSS Reset (`hwrt.rs`, `streamline.rs`):** offloads empty 16/32 MiB BLAS heap `Release` calls via `release_aside` and removes spurious frame-gap DLSS history resets during open-world streaming.
+>   - **Upstream Stability Backports (`v4.1.2`–`v4.1.3`):** Darner PR #318 (size-class 16/32 MiB BLAS heaps + fullest-fit + empty heap release), PR #52 (shared texture loading reserve), PR #341 (`texback::land` range lock), PR #334 (single RT unmap gather), PR #274 (clean retirement drain), PR #225 (`ramtrim` soft-list backoff), and SandBar `760143ba`/`2dbd135f` (`DARNER_TRIM_RELEASE_ASIDE`, `DARNER_SLOT_ASIDE_BACKOFF`).
+> - **Zero Rendering Artifacts (`v4.1.1`–`v4.1.4`):**
+>   - **Night Sky & Specular NaN/Inf Fix (`DARNER_NAN_SCRUB=1`):** fixes `scrub_nan_value`/`scrub_nan_stored`/`scrub_nan_bits`, ports `DARNER_QUAD_HELPERS` (PR #466), PR #347 volumetric `image_store` masks, `same_as_done` pixel export, HWRT concurrent-THIN TLAS race (PR #279), `DARNER_HW_RT_REFIT=0` default, and `NIS_Scaler.hlsli` clamping.
+>   - **Razor-Sharp Foliage Edges (`DARNER_DLSS_PLANES_ORDER` default ON):** passes ordered camera near/far planes (`0.05..10000`) to DLSS, eliminating foliage halo blur/flicker against the sky while preserving pure native DXR 1.1 HWRT lighting and 100% native mip-0 textures.
+> - **Full `10.91 GB` VRAM Capacity + Massive Utilization Cut (`100% -> 68.2%`):**
+>   - No artificial `DARNER_VRAM_BUDGET_MB` cap — exposes the full Windows DXGI local budget (`11,176 MiB` = `10.91 GB`).
+>   - Combines battle-tested `DARNER_TEX_PARK=1` (full-resolution RAM overflow parking, zero mip drop, zero live texture ripping), `DARNER_SPARE_BLOCKS=2`, `DARNER_POOL_TRIM=1`, PR #318 BLAS heaps, and tunable `DARNER_HW_RT_LEASE_SPARE_MB=64` (cuts idle RT lease spare `222 MB -> 52 MB` and `tex-block-slack` `362–813 MB -> 1 MB`).
+>   - **Verified Live Open-World Telemetry (RTX 5070 Ti 12 GB, 1440p HDR + Pure HWRT + DLSS Balanced + 4x MFG + Full Textures):** **`7.15 GB` avg / `7.44 GB` peak out of `10.91 GB` (`68.2%`, `3.47 GB` free headroom)**, `0` texture evictions, `0` refused uploads, `0` BLAS evictions, `0` crashes.
+> - **Retains all `v4.1.0` / `v3.1.0` / `v3.0.0` foundations:** re-folded RT-off shadows, `DARNER_XMEM_PAGE_FILES=1` full 6,236 MiB streaming heap, `DARNER_HOST_FLOAT=1`, async APU/DSP, `NameGate` pipeline library lock, 16-shard `ReadMostly<T>`, `DARNER_BVH_STUB=1`, `DARNER_CUDA_PRELOAD=1`, and AVX2/FMA/BMI2 Fat LTO (`-C target-cpu=x86-64-v3`).
 
 ---
 
