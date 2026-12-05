@@ -130,9 +130,9 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `DARNER_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
-    /// our swap chain is Streamline's proxy of it, so that Streamline sees
-    /// the presents (its bookkeeping per frame).
+    /// `DARNER_STREAMLINE_PRESENT=0`: disables wrapping the swap chain with
+    /// Streamline's proxy when DLSS runs without frame generation (default: on
+    /// so Streamline observes every present and updates its VRAM budget).
     pub present_hook: bool,
     /// `DARNER_FSR_FRAMEGEN=1`: AMD FSR 3 frame generation where DLSS Frame
     /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
@@ -180,7 +180,7 @@ impl Asked {
             reactive: var("DARNER_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("DARNER_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("DARNER_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("DARNER_STREAMLINE_PRESENT"),
+            present_hook: var("DARNER_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("DARNER_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
@@ -383,6 +383,8 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    /// Host frame index of the previous DLSS evaluation (resets history across >2 frame gaps).
+    last_eval_frame: Option<u64>,
     /// Frame generation: on, and the frames shown for each rendered one last asked of it (0 off).
     framegen_on: bool,
     framegen_times: u32,
@@ -393,6 +395,7 @@ struct Calls {
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
+    last_eval_frame: None,
     framegen_on: false,
     framegen_times: 0,
     reflex_mode: abi::REFLEX_OFF,
@@ -2722,12 +2725,21 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     record_mode(list, textures, camera, pre_exposure, id, None)
 }
 
-/// `DARNER_DLSS_PLANES_ORDER=1` (read once; off by default): DLSS upscaling
-/// is told the camera's planes in order, nearer first ([`plan::Camera::for_upscaling`];
-/// from stasadance's PR #3743 on the old GitHub repo), and its constants are logged
-/// 8 in a row every 240 upscalings. Unset or any other value: the planes as named.
+/// `DARNER_DLSS_PLANES_ORDER` (read once; on by default, `=0` disables): DLSS
+/// upscaling is told the camera's planes in order, nearer first
+/// ([`plan::Camera::for_upscaling`]; PR #3743 / MiniVI `158fba11`), fixing
+/// inverted `near=10000, far=0.05` depth linearization that smeared and
+/// flickered high-depth-contrast foliage/tree edges against the sky.
 fn dlss_planes_order_on() -> bool {
-    crate::asked_for!("DARNER_DLSS_PLANES_ORDER")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_DLSS_PLANES_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// Whether DLSS temporal history should reset on this frame (explicit reset,
+/// render/output mode change, or a discontinuity of >2 frames such as a menu
+/// or loading gap; ported from MiniVI `158fba11`).
+fn should_reset_dlss(camera_reset: bool, changed: bool, last_eval_frame: Option<u64>, cur_frame: u64) -> bool {
+    camera_reset || changed || last_eval_frame.is_some_and(|prev| cur_frame.saturating_sub(prev) > 2)
 }
 
 fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64, selected: Option<u32>) -> Result<Recorded, String> {
@@ -2797,7 +2809,12 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         Some(opt)
     };
     let modes = selected.as_ref().map_or(plan::MODES.as_slice(), std::slice::from_ref);
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = modes
+        .iter()
+        .copied()
+        .filter(|&m| selected.is_some() || m != abi::DLSS_ULTRA_QUALITY)
+        .map(|m| (m, optimal(&mut calls, m)))
+        .collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let Some(mode) = plan::pick_mode(camera.render, output, optimal_of_mode) else {
         // Said once, with what would work: the line below repeats every frame and names
@@ -2828,24 +2845,20 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
+    let cur_frame = crate::frame::current();
+    let reset = should_reset_dlss(camera.reset, changed, calls.last_eval_frame, cur_frame);
     calls.last = Some((mode, camera.render, output));
+    calls.last_eval_frame = Some(cur_frame);
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     if output[0] > 0 {
         RENDER_RATIO.store((camera.render[0] as f32 / output[0] as f32).to_bits(), Relaxed);
     }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    // `DARNER_DLSS_PLANES_ORDER=1` (read once, off by default; from
-    // stasadance's PR #3743 on the old GitHub repo, a48d4df058 + 29cdc4af46): the nearer
-    // plane as the near one, as frame generation has it. The title names the
-    // far plane first (near 10000, far 0.05, inverted depth), which as named
-    // made an endless projection from 10000 on and DLSS linearised depth
-    // against it (a smear, worst where depth tells most apart). Off: the
-    // planes as named, as upscaling was recorded before.
     let in_order = dlss_planes_order_on();
-    let constants = camera.for_upscaling(in_order).constants(plan.asked.jitter, plan.asked.mvec);
-    if in_order {
-        // The jitter sequence and the rest of what upscaling is told, now and then: a smear
-        // that comes and goes is matched to these by time.
+    let mut ordered = camera.for_upscaling(in_order);
+    ordered.reset = reset;
+    let constants = ordered.constants(plan.asked.jitter, plan.asked.mvec);
+    if crate::asked_for!("DARNER_DLSS_PLANES_LOG") {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Relaxed);
         if n % 240 < 8 {
@@ -2915,6 +2928,7 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    calls.last_eval_frame = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
@@ -3819,8 +3833,10 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     };
     asked.dlss = true;
     let check_fsr_framegen = present && asked.fsr_framegen;
-    // (`DARNER_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook && !check_fsr_framegen;
+    // If `DARNER_STREAMLINE_PRESENT=1` was explicitly asked for, check DLSS
+    // without frame generation; otherwise keep FG probing enabled.
+    let explicit_present_only = std::env::var_os("DARNER_STREAMLINE_PRESENT").is_some_and(|v| v == "1");
+    asked.framegen = !explicit_present_only && !check_fsr_framegen;
     let outcome = match load_and_init(&asked, false, mfg_loaded()) {
         Ok(outcome) => outcome,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -4710,5 +4726,31 @@ mod framegen_tests {
         assert_eq!(effective_reflex_mode(true, ReflexMode::Off), ReflexMode::On);
         assert_eq!(effective_reflex_mode(true, ReflexMode::On), ReflexMode::On);
         assert_eq!(effective_reflex_mode(true, ReflexMode::Boost), ReflexMode::Boost);
+    }
+
+    #[test]
+    fn should_reset_dlss_detects_cuts_and_menu_gaps_and_orders_planes() {
+        assert!(!should_reset_dlss(false, false, None, 0));
+        assert!(!should_reset_dlss(false, false, Some(10), 11));
+        assert!(!should_reset_dlss(false, false, Some(10), 12));
+        assert!(should_reset_dlss(false, false, Some(10), 13));
+        assert!(should_reset_dlss(true, false, Some(10), 11));
+        assert!(should_reset_dlss(false, true, Some(10), 11));
+
+        let camera = plan::Camera {
+            jitter: [0.25, -0.25],
+            motion_scale: [1484.0, 835.0],
+            render: [1484, 835],
+            output: [2560, 1440],
+            near: 10_000.0,
+            far: 0.05,
+            fov_y: 0.47,
+            reset: false,
+            flags: plan::FFX_DEPTH_INVERTED | plan::FFX_HIGH_DYNAMIC_RANGE,
+        };
+        let ordered = camera.for_upscaling(true).constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!(ordered.camera_near, 0.05);
+        assert_eq!(ordered.camera_far, 10_000.0);
+        assert!(ordered.camera_view_to_clip[2][2].abs() > 1e-6);
     }
 }

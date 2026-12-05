@@ -300,6 +300,41 @@ pub(super) fn sweep_uav_spare() {
     }
 }
 
+/// Releases objects trimmed under VRAM/RAM pressure on a dedicated background
+/// thread (`DARNER_TRIM_RELEASE_ASIDE`, on unless `0`, ported from SandBar
+/// `760143ba`) so synchronous D3D12 COM drops do not stall the submitting
+/// thread during pressure sweeps.
+pub(crate) fn release_aside<T: Send + 'static>(gone: T) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DARNER_TRIM_RELEASE_ASIDE").is_none_or(|v| v != "0")) {
+        drop(gone);
+        return;
+    }
+    type Gone = Box<dyn Send>;
+    static SEND: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Gone>>>> = OnceLock::new();
+    let send = SEND.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::channel::<Gone>();
+        std::thread::Builder::new()
+            .name("darner-trim-release".into())
+            .spawn(move || {
+                while let Ok(gone) = take.recv() {
+                    let _s = crate::timeline::span("trim: released aside");
+                    drop(gone);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match send {
+        Some(send) => {
+            if let Err(e) = send.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(gone)) {
+                drop(e.0);
+            }
+        }
+        None => drop(gone),
+    }
+}
+
 fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
     if trimmed.is_empty() {
         return;
@@ -309,7 +344,7 @@ fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
     UAV_SPARE_STATS[2].fetch_sub(count, Ordering::Relaxed);
     UAV_SPARE_STATS[3].fetch_sub(bytes, Ordering::Relaxed);
     UAV_SPARE_STATS[4].fetch_add(bytes, Ordering::Relaxed);
-    drop(trimmed);
+    release_aside(trimmed);
 }
 
 #[cfg(test)]

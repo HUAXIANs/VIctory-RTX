@@ -5697,7 +5697,6 @@ fn reclaim_dead_render_targets_with(
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let forced = flush != 0;
-    static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
@@ -5761,7 +5760,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     // the submitting thread, which hands its look on to no other.
     let here = crate::host::sweeper::here();
     if !forced && slot_evict_aside() && !here {
-        slot_look_aside(job);
+        slot_look_aside(job, over_budget);
         return (0, 0);
     }
     // On the sweep's thread a part of the table at a time, as aside, with a
@@ -5798,6 +5797,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     (n, bytes)
 }
+
+/// When [`slot_evict`] may look again (`crate::host::now_ms`), updated after a
+/// pass on either the submitting thread or the aside worker ([`slot_evict_backoff_ms`]).
+#[cfg(windows)]
+static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What a [`slot_evict`] pass asks for: the bytes to let go, how long and
 /// for how many frames a copy must have been unused, the frame of the pass
@@ -5945,7 +5949,7 @@ fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize)
 
 /// Begins [`slot_evict`]'s look on a thread of its own, unless one runs.
 #[cfg(windows)]
-fn slot_look_aside(job: SlotJob) {
+fn slot_look_aside(job: SlotJob, over_budget: bool) {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
     if SLOT_LOOKING.swap(true, AcqRel) {
         return;
@@ -5978,6 +5982,15 @@ fn slot_look_aside(job: SlotJob) {
         // (The slots after the table: a thread making a slot takes the
         // table under the slot's lock.)
         let victims = slot_choose(look, &job);
+        // Back off aside looks just like submitting-thread looks (ported from
+        // SandBar `2dbd135f`; `DARNER_SLOT_ASIDE_BACKOFF=0` disables) so empty
+        // scans under VRAM pressure do not stall view threads every second.
+        if std::env::var_os("DARNER_SLOT_ASIDE_BACKOFF").is_none_or(|v| v != "0") {
+            NEXT_SLOT_MS.store(
+                crate::host::now_ms().saturating_add(slot_evict_backoff_ms(victims.len() as u64, over_budget)),
+                Relaxed,
+            );
+        }
         let us = began.elapsed().as_micros() as u64;
         SLOT_ASIDE[0].fetch_add(1, Relaxed);
         SLOT_ASIDE[1].fetch_add(us, Relaxed);

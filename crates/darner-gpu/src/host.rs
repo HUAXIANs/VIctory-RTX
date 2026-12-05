@@ -3230,8 +3230,8 @@ pub(crate) fn trim_preludes(keep: usize) -> usize {
     };
     let n = gone.len();
     PRELUDES_ALIVE.fetch_sub(n as u64, Ordering::Relaxed);
-    // Released outside the lock.
-    drop(gone);
+    // Released outside the lock (and off the submitting thread under pressure).
+    uav_pool::release_aside(gone);
     n
 }
 
@@ -5098,7 +5098,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    uav_pool::release_aside(freed);
     bytes + ahead
 }
 
@@ -9057,7 +9057,8 @@ mod torn;
 mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
-mod uav_pool;
+pub(crate) mod uav_pool;
+pub(crate) use uav_pool::release_aside;
 mod upq;
 pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
