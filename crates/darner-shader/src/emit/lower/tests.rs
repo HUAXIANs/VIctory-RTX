@@ -1291,7 +1291,7 @@ fn divergent_broadcast_quad_read_is_guarded() {
 }
 
 #[test]
-fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
+fn scrub_nan_clamps_inf_preserves_image_sentinels_and_clamp_hdr_replaces_nan() {
     use super::Lower;
     use crate::emit::bitcode::pred;
 
@@ -1333,20 +1333,53 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
     let zero = l.s.m.f32(0);
     let max = l.s.m.f32(super::HDR_MAX.to_bits());
 
+    // Pixel color output scrub: clamps ±Inf -> ±65504.0 via EQ and zeroes only NaN via IUGT.
     let preds_before = l.s.m.cmp_preds().len();
     let scrubbed = l.scrub_nan_value(sample);
     let scrub_preds = &l.s.m.cmp_preds()[preds_before..];
     assert!(
-        !scrub_preds.contains(&pred::UGE),
-        "scrub_nan must not rely on FP fcmp uge (fast-math foldable)"
+        !scrub_preds.contains(&pred::UGE) && !scrub_preds.contains(&pred::IUGE),
+        "scrub_nan_value must not fold ±Inf to 0.0 via UGE/IUGE"
     );
     assert!(
-        scrub_preds.contains(&pred::IUGE),
-        "scrub_nan must compare masked exponent bits via integer IUGE"
+        scrub_preds.contains(&pred::EQ) && scrub_preds.contains(&pred::IUGT),
+        "scrub_nan_value must clamp ±Inf via EQ and zero NaN via IUGT"
+    );
+    let Some((_, nan_zero, no_inf)) = l.s.m.select_operands(scrubbed) else {
+        panic!("scrub_nan_value must end with NaN select");
+    };
+    assert_eq!(nan_zero, zero, "scrub_nan_value must select 0.0 on NaN");
+    assert!(
+        matches!(l.s.m.select_operands(no_inf), Some((_, held, f)) if held != zero && f == sample),
+        "scrub_nan_value must select ±65504.0 (not 0.0) on ±Inf"
+    );
+
+    // Proven-float compute image_store scrub: zeroes only NaN via IUGT, preserving ±Inf sentinels.
+    let preds_before_stored = l.s.m.cmp_preds().len();
+    let stored = l.scrub_nan_stored_value(sample);
+    let stored_preds = &l.s.m.cmp_preds()[preds_before_stored..];
+    assert_eq!(
+        stored_preds,
+        &[pred::IUGT],
+        "scrub_nan_stored_value must test only NaN via bitwise IUGT"
     );
     assert!(
-        matches!(l.s.m.select_operands(scrubbed), Some((_, t, f)) if t == zero && f == sample),
-        "scrub_nan must select 0.0 on NaN/Inf"
+        matches!(l.s.m.select_operands(stored), Some((_, t, f)) if t == zero && f == sample),
+        "scrub_nan_stored_value must select 0.0 only on NaN"
+    );
+
+    // Untyped 32-bit compute image_store scrub: matches canonical float NaNs via EQ, keeping 0xFFFF_FFFF & ±Inf.
+    let preds_before_bits = l.s.m.cmp_preds().len();
+    let bits_scrubbed = l.scrub_nan_bits_value(sample);
+    let bits_preds = &l.s.m.cmp_preds()[preds_before_bits..];
+    assert_eq!(
+        bits_preds,
+        &[pred::EQ, pred::EQ],
+        "scrub_nan_bits_value must match canonical NaN bit patterns via EQ"
+    );
+    assert!(
+        matches!(l.s.m.select_operands(bits_scrubbed), Some((_, t, f)) if t == zero && f == sample),
+        "scrub_nan_bits_value must select 0.0 only on canonical NaNs"
     );
 
     let preds_before_clamp = l.s.m.cmp_preds().len();

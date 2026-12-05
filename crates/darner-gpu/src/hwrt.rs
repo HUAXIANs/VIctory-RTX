@@ -79,11 +79,20 @@ pub fn requested() -> bool {
 }
 
 /// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled
-/// (on by default when `DARNER_HW_RT=1`; set `DARNER_HW_RT_REFIT=0` to
-/// force full BLAS rebuilds).
+/// (off by default when `DARNER_HW_RT=1`, matching SandBar `2ebfc2b9` so
+/// skinned characters do not retain stale RT arm/self-shadows from earlier
+/// poses; set `DARNER_HW_RT_REFIT=1` to re-enable refits).
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_REFIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_REFIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether a geometry whose `transform3x4` has no shadow on the card (or is
+/// unaligned and unreadable by the CPU) is omitted instead of built with an
+/// identity transform at the BLAS origin (`SandBar` `18f73068`, on unless `0`).
+fn tx_missing_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HWRT_TX_MISSING_OUT").is_none_or(|v| v != "0"))
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
@@ -2005,6 +2014,13 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// Set by `execute_copy` when this `HostAs` is aliased to a second
+    /// console VA. For `AsKind::Tlas`, `alloc_or_reuse_as` checks this flag
+    /// instead of `Arc::strong_count == 1` so two `DARNER_THIN` worker
+    /// threads overlapping in `execute_tlas` reuse the same TLAS buffer
+    /// instead of allocating an unbuilt TLAS and calling `refresh_tlas_views`
+    /// while earlier frames are tracing it (PR #279).
+    copied: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -3153,6 +3169,7 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            copied: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -3410,7 +3427,11 @@ impl HwRtManager {
                         && existing.update_scratch == update_scratch
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys))
-                && Arc::strong_count(existing) == 1
+                && if kind == AsKind::Tlas {
+                    !existing.copied.load(Ordering::Acquire)
+                } else {
+                    Arc::strong_count(existing) == 1
+                }
             {
                 return Some(existing.clone());
             }
@@ -3452,9 +3473,20 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            copied: std::sync::atomic::AtomicBool::new(false),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            if kind == AsKind::Tlas
+                && !force_new
+                && !tlas_fresh()
+                && let Some(existing) = map.get(&console_va)
+                && existing.kind == AsKind::Tlas
+                && existing.size >= need
+                && !existing.copied.load(Ordering::Acquire)
+            {
+                return Some(existing.clone());
+            }
             map.insert(console_va, entry.clone());
         }
         if kind == AsKind::Blas {
@@ -4677,9 +4709,13 @@ impl HwRtManager {
                     }
                     staged |= 4;
                     tx_off
+                } else if tx_missing_out() {
+                    return None;
                 } else {
                     0
                 }
+            } else if tx_missing_out() {
+                return None;
             } else {
                 0
             }
@@ -5123,9 +5159,10 @@ impl HwRtManager {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
                 is_blas = existing.kind == AsKind::Blas;
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
-                // so a future build/update at `src` allocates a fresh buffer without
-                // mutating `dest`!
+                existing.copied.store(true, Ordering::Release);
+                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `copied`
+                // (TLAS) or `Arc::strong_count` (BLAS) so a future build/update
+                // at `src` allocates a fresh buffer without mutating `dest`!
                 if is_blas {
                     self.show_copy(list, dest, src);
                 }

@@ -4438,10 +4438,10 @@ impl<'a> Lower<'a> {
         self.src_bits(inst, k)
     }
 
-    /// With `DARNER_NAN_SCRUB=1`, `f` or 0 where it is NaN or an infinity. Used on the
-    /// colours pixel shaders write and on float image stores: one such value reaching the
-    /// title's bloom, blur or the upscaler spreads into black patches that stay in its
-    /// history (black blobs on NVIDIA). Not what the console does, so it is a switch.
+    /// With `DARNER_NAN_SCRUB=1`, `f` or 0 where it is NaN, and `±65504.0` (largest finite
+    /// half-float of the same sign) where it is `±Inf` (`a503738c` / `158fba11`). Used on
+    /// pixel shader colour outputs: scrubbing `±Inf` to `0.0` turned bright sunset/sky
+    /// highlights into jet-black holes in bloom and temporal history.
     fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
             return f;
@@ -4450,15 +4450,67 @@ impl<'a> Lower<'a> {
     }
 
     fn scrub_nan_value(&mut self, f: V) -> V {
-        // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN checks away.
+        // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN/Inf checks away.
         let c = self.cur;
         let bits = self.as_int(f);
         let mask = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
-        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let half_max = self.s.m.i32(0x477F_E000); // 65504.0f32
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let held_bits = self.s.m.bin(c, Bin::Or, sign, half_max);
+        let held = self.as_float(held_bits);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        let no_inf = self.s.m.select(c, is_inf, held, f);
+        self.s.m.select(c, is_nan, zero, no_inf)
+    }
+
+    /// `DARNER_NAN_SCRUB=1` for proven float `image_store` channels: replaces only NaN
+    /// (`abs > 0x7F80_0000`) with `0.0` and keeps `±Inf` intact so volumetric cloud, fog,
+    /// and ray-distance sentinels never collapse to `0.0` (`158fba11`).
+    fn scrub_nan_stored(&mut self, f: V) -> V {
+        if !nan_scrub() {
+            return f;
+        }
+        self.scrub_nan_stored_value(f)
+    }
+
+    fn scrub_nan_stored_value(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, is_nan, zero, f)
+    }
+
+    /// `DARNER_NAN_SCRUB=1` for untyped 32-bit `image_store` channels not proven float:
+    /// scrubs only canonical float NaN bit patterns (`0x7FC0_0000`, `0xFFC0_0000`,
+    /// `0x7FFF_FFFF`) while preserving `0xFFFF_FFFF` integer bitmasks and `±Inf` (`158fba11`).
+    fn scrub_nan_bits(&mut self, f: V) -> V {
+        if !nan_scrub() {
+            return f;
+        }
+        self.scrub_nan_bits_value(f)
+    }
+
+    fn scrub_nan_bits_value(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let quiet = self.s.m.i32(0x7FC0_0000);
+        let ones = self.s.m.i32(0x7FFF_FFFF);
+        let is_quiet = self.s.m.cmp(c, pred::EQ, abs, quiet);
+        let is_ones = self.s.m.cmp(c, pred::EQ, bits, ones);
+        let is_nan = self.s.m.bin(c, Bin::Or, is_quiet, is_ones);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, is_nan, zero, f)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -4513,9 +4565,12 @@ impl<'a> Lower<'a> {
         let h = self
             .s
             .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        // Prevent drivers from folding legacyF32ToF16 -> legacyF16ToF32 back into `f` (PR #347).
+        let low = self.s.m.i32(0xFFFF);
+        let opaque = self.s.m.bin(c, Bin::And, h, low);
         let back = self
             .s
-            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[opaque]);
         let (fa, ba) = (self.unary(6, f), self.unary(6, back));
         // Ordered: never for NaN.
         let away = self.s.m.cmp(c, pred::OGT, ba, fa);
@@ -6065,6 +6120,20 @@ impl<'a> Lower<'a> {
         let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
         let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
         let ok = self.lane_bit_of(c, src, lo, hi);
+        if !super::quad_helpers() {
+            return self.s.m.select(c, ok, r, x);
+        }
+        // The ballot leaves helper lanes out, the console's whole-quad mode has them in EXEC:
+        // count helper neighbours via a quad read of `isHelperLane` (Darner PR #466).
+        let helper = self.helper_lane();
+        let c = self.cur;
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let helper_i32 = self.s.m.select(c, helper, one, zero);
+        let src_helper = self.quad_pick(helper_i32, pick);
+        let c = self.cur;
+        let src_helper = self.s.m.cmp(c, pred::NE, src_helper, zero);
+        let yes = self.s.m.bool(true);
+        let ok = self.s.m.select(c, ok, yes, src_helper);
         self.s.m.select(c, ok, r, x)
     }
 
@@ -12998,15 +13067,19 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.scrub_nan_stored(f)
                 } else {
-                    self.float_of(v)?
+                    let known = self.floats.contains_key(&v);
+                    let f = self.float_of(v)?;
+                    if known {
+                        self.scrub_nan_stored(f)
+                    } else {
+                        self.scrub_nan_bits(f)
+                    }
                 });
-            }
-            // `DARNER_NAN_SCRUB=1` (see `scrub_nan`).
-            for v in &mut vals {
-                *v = self.scrub_nan(*v);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -14342,7 +14415,15 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            if !(e.done && self.s.pixel) {
+            // Allow a pixel shader color export prior to its done export when guarded by the
+            // same EXEC mask (ported from ReVIctory `fdc4843` / MiniVI `6c9e70c7`).
+            let same_as_done = self.s.pixel
+                && !e.done
+                && (i + 1..self.x.p.blocks[b].insts.len()).any(|k| {
+                    self.exports.get(&(b, k)).is_some_and(|d| d.done)
+                        && self.x.st.guards[b][k] == self.x.st.guards[b][i]
+                });
+            if !(e.done && self.s.pixel || same_as_done) {
                 return Err("a conditional export");
             }
             let t = self.s.m.bool(true);
