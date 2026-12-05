@@ -8871,6 +8871,7 @@ mod hdr;
 pub use hdr::hdr_display_info;
 pub(crate) use hdr::{hdr_active, paper_white, set_plane_color_space};
 mod menu;
+mod trainer;
 pub use menu::{settings_pad_capture, settings_pad_key};
 pub(crate) use menu::{followed as followed_link, merged_settings, presets as menu_presets, rows as menu_rows, settings_file, write_whole};
 mod pace;
@@ -18880,6 +18881,8 @@ struct Presenter {
     advisor: panel::Advisor,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// The F4 / R3+Right native PC Americas Mod Menu & Trainer.
+    trainer: trainer::Trainer,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
     tearing: bool,
@@ -18990,6 +18993,7 @@ impl Presenter {
         self.panel.frame(self.meter.line_due());
         self.advisor.frame();
         self.menu.frame();
+        self.trainer.frame();
         self.meter.frame(self.hwnd, code, retry, frame, call_us);
         crate::stall::presented();
     }
@@ -20363,6 +20367,7 @@ impl Host {
             }
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
+            p.trainer.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -20671,6 +20676,7 @@ impl Host {
                 low_commit: low_commit::Watch::default(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),
+                trainer: trainer::Trainer::new(),
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,

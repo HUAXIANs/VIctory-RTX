@@ -1,22 +1,31 @@
-<p align="center"><img src="docs/darner-logo.png" alt="VIctory-RTX v4.1.4" width="260"></p>
+<p align="center"><img src="docs/darner-logo.png" alt="VIctory-RTX v4.2.0" width="260"></p>
 
-# VIctory-RTX v4.1.4 (Darner 12.05 + RTX 5070 Ti Edition)
+# VIctory-RTX v4.2.0 (Darner 12.05 + RTX 5070 Ti + Native PC Americas Trainer)
 
-> **[中文文档 (README.zh-CN.md)](README.zh-CN.md)** · **[Latest Release (`v4.1.4`)](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)**
+> **[中文文档 (README.zh-CN.md)](README.zh-CN.md)** · **[Latest Release (`v4.2.0`)](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)**
 >
-> **VIctory-RTX v4.1.4** builds on `v4.1.0` with complete **DXR 1.1 Hardware RT + 1440p HDR + DLSS Balanced + 4x Blackwell MFG** stability, spotless rendering, zero driving crashes, and a **3.47 GB VRAM reduction at 100% native texture resolution** — verified live on an RTX 5070 Ti Laptop GPU (12 GB GDDR7, Windows 11 26300):
-> - **Zero Driving Crashes (`v4.1.4`):**
->   - **Batch-Cull Heap Guard (`DARNER_CULL_FLOOR_MB=16`, ported from SandBar `09909814` / ReVIctory `c8e29fa7`):** injects hardware lane guards (`byte >= 16 MiB`) on 1,546 raw stores/atomics across the 4 open-world culling compute shaders (`CS_Prop_BatchCull`, `CS_Prop_BatchNoCull`, `CS_Tree_BatchCull`, `CS_Tree_BatchCull_ImposterOnly`), eliminating silent mid-drive crashes caused by stray atomics corrupting the 174 MiB heap head.
->   - **Async Empty BLAS Heap Release & Stable DLSS Reset (`hwrt.rs`, `streamline.rs`):** offloads empty 16/32 MiB BLAS heap `Release` calls via `release_aside` and removes spurious frame-gap DLSS history resets during open-world streaming.
->   - **Upstream Stability Backports (`v4.1.2`–`v4.1.3`):** Darner PR #318 (size-class 16/32 MiB BLAS heaps + fullest-fit + empty heap release), PR #52 (shared texture loading reserve), PR #341 (`texback::land` range lock), PR #334 (single RT unmap gather), PR #274 (clean retirement drain), PR #225 (`ramtrim` soft-list backoff), and SandBar `760143ba`/`2dbd135f` (`DARNER_TRIM_RELEASE_ASIDE`, `DARNER_SLOT_ASIDE_BACKOFF`).
-> - **Zero Rendering Artifacts (`v4.1.1`–`v4.1.4`):**
->   - **Night Sky & Specular NaN/Inf Fix (`DARNER_NAN_SCRUB=1`):** fixes `scrub_nan_value`/`scrub_nan_stored`/`scrub_nan_bits`, ports `DARNER_QUAD_HELPERS` (PR #466), PR #347 volumetric `image_store` masks, `same_as_done` pixel export, HWRT concurrent-THIN TLAS race (PR #279), `DARNER_HW_RT_REFIT=0` default, and `NIS_Scaler.hlsli` clamping.
->   - **Razor-Sharp Foliage Edges (`DARNER_DLSS_PLANES_ORDER` default ON):** passes ordered camera near/far planes (`0.05..10000`) to DLSS, eliminating foliage halo blur/flicker against the sky while preserving pure native DXR 1.1 HWRT lighting and 100% native mip-0 textures.
-> - **Full `10.91 GB` VRAM Capacity + Massive Utilization Cut (`100% -> 68.2%`):**
->   - No artificial `DARNER_VRAM_BUDGET_MB` cap — exposes the full Windows DXGI local budget (`11,176 MiB` = `10.91 GB`).
->   - Combines battle-tested `DARNER_TEX_PARK=1` (full-resolution RAM overflow parking, zero mip drop, zero live texture ripping), `DARNER_SPARE_BLOCKS=2`, `DARNER_POOL_TRIM=1`, PR #318 BLAS heaps, and tunable `DARNER_HW_RT_LEASE_SPARE_MB=64` (cuts idle RT lease spare `222 MB -> 52 MB` and `tex-block-slack` `362–813 MB -> 1 MB`).
->   - **Verified Live Open-World Telemetry (RTX 5070 Ti 12 GB, 1440p HDR + Pure HWRT + DLSS Balanced + 4x MFG + Full Textures):** **`7.15 GB` avg / `7.44 GB` peak out of `10.91 GB` (`68.2%`, `3.47 GB` free headroom)**, `0` texture evictions, `0` refused uploads, `0` BLAS evictions, `0` crashes.
-> - **Retains all `v4.1.0` / `v3.1.0` / `v3.0.0` foundations:** re-folded RT-off shadows, `DARNER_XMEM_PAGE_FILES=1` full 6,236 MiB streaming heap, `DARNER_HOST_FLOAT=1`, async APU/DSP, `NameGate` pipeline library lock, 16-shard `ReadMostly<T>`, `DARNER_BVH_STUB=1`, `DARNER_CUDA_PRELOAD=1`, and AVX2/FMA/BMI2 Fat LTO (`-C target-cpu=x86-64-v3`).
+> **VIctory-RTX v4.2.0** integrates a complete, native PC port of the **Americas Mod Menu & Trainer** directly into `darner.exe` (zero external injector, zero console homebrew loader) alongside all `v4.1.4` **DXR 1.1 Hardware RT + 1440p HDR + DLSS Balanced + 4x Blackwell MFG** stability and VRAM breakthroughs:
+> - **Native PC Americas Mod Menu & Trainer (`v4.2.0`, `crates/darner-trainer` + `crates/darner-gpu` + `crates/darner-hle`):**
+>   - **Hotkeys:** press **`F4`** (keyboard) or **`R3 + D-Pad Right`** (gamepad) anytime in-game; navigate with Arrow keys / D-Pad, `Enter` / `A`, `Backspace` / `Esc` / `B`, mouse click/wheel, **`/`** or **`Tab`** for live search & custom name/hex input, and **`L`** to toggle **中文 / English** live. Disable anytime with `DARNER_TRAINER=0`.
+>   - **Translucent Native D3D12 Overlay:** renders cleanly in both SDR and HDR PQ with live telemetry (`XYZ` coordinates, wanted stars, hand/total cash, active ped/vehicle pool counts) and toast feedback while automatically capturing menu navigation input without leaking to the game.
+>   - **All 11 Categories Ported to Xbox Series `v1.0.2.1` (6,804 dynamically resolved RAGE 9 script natives + verified engine hooks):**
+>     1. **Player:** God Mode, Auto-Revive, Heal + Repair, Camera-relative No-Clip Fly (WASD/Left Stick + Space/RT up + Ctrl/LT down + Shift/L3 boost) with adjustable speed, Super Jump, Infinite Stamina, Super Run multiplier, Never Wanted, Police Off, Set Wanted Level (`0–6`), Wanted `+1`, Invisibility, Clear Ped Tasks.
+>     2. **Vehicle:** Spawn Vehicle by name or 64-bit hash (with optional auto-warp inside), Vehicle God Mode, Warp Nearest / Last Car, Instant Repair, Flip Upright, Speed & Turbo Boost, Vehicle Jump, Cycle Presets, Shut All Doors, Detach Part, Spin Car.
+>     3. **Mod Shop:** Live `LookSetDB` / `RecipeDB` inspection for the current vehicle, per-recipe fit/remove toggles, Max Upgrade (Performance / All).
+>     4. **Teleport:** Categorized landmarks & global live search, Teleport Forward (`5m` / `25m`), Up (`+50m`), Nearest Ped, and persistent custom spots in `%LOCALAPPDATA%\darner\locations.txt`.
+>     5. **World:** Set Clock Hour (`0–23`), Freeze Time, Live Engine Weather Table browser & Next Weather cycle, Time Scale (`0.1x–2.0x`), Ped & Vehicle Density multipliers.
+>     6. **Weapons & Items:** Give weapons/items by name or 32-bit JOAAT hash with search and count stepper.
+>     7. **Model Swap:** Swap into nearest live ped or stream & switch by model name/hash.
+>     8. **Wardrobe:** Inspect active appearance pieces on player or nearest ped.
+>     9. **Money:** Live hand/total cash readout + atomic exact-amount cash additions (`+$1,000` to `+$1,000,000`).
+>     10. **Fun & Chaos:** Blast Ahead, Blast All Vehicles, Clear Nearby Peds, Delete Nearby Vehicles, Clear Area, Ped Cannon, Black Hole, Meteor Shower.
+>     11. **Language & Credits:** Instant bilingual switch (`中文 / English`), preset reload, and attribution to **XeMo** (original Americas PS5 Menu) & **James Reborn** (tester).
+>   - **Zero Game Assets in Repo (`docs/asset-policy.md`):** all engine discovery happens dynamically at runtime; optional user-generated preset lists can be placed outside the repo at `%LOCALAPPDATA%\darner\americas_presets.json`.
+> - **All `v4.1.4` Stability, Rendering & VRAM Foundations Retained:**
+>   - **Zero Driving Crashes (`v4.1.4`):** Batch-Cull Heap Guard (`DARNER_CULL_FLOOR_MB=16`), async empty BLAS heap release (`release_aside`), stable DLSS reset, and upstream PR #318 / #52 / #341 / #334 / #274 / #225 + SandBar stability patches.
+>   - **Zero Rendering Artifacts (`v4.1.1`–`v4.1.4`):** `DARNER_NAN_SCRUB=1` night sky/specular NaN fix, `DARNER_QUAD_HELPERS` (PR #466), PR #347 volumetric masks, HWRT concurrent TLAS fix (PR #279), `DARNER_DLSS_PLANES_ORDER` sharp foliage edges.
+>   - **Full `10.91 GB` VRAM Capacity (`100% -> 68.2%` utilization):** zero artificial `DARNER_VRAM_BUDGET_MB` cap, `DARNER_TEX_PARK=1` full-res RAM parking, `DARNER_SPARE_BLOCKS=2`, `DARNER_POOL_TRIM=1`, `DARNER_HW_RT_LEASE_SPARE_MB=64` (verified `7.15 GB` avg / `7.44 GB` peak out of `10.91 GB`, `0` evictions, `0` crashes on RTX 5070 Ti 12 GB).
+>   - **Retains all `v4.1.0` / `v3.1.0` / `v3.0.0` foundations:** re-folded RT-off shadows, `DARNER_XMEM_PAGE_FILES=1` full 6,236 MiB heap, `DARNER_HOST_FLOAT=1`, async APU/DSP, `NameGate`, 16-shard `ReadMostly<T>`, `DARNER_BVH_STUB=1`, `DARNER_CUDA_PRELOAD=1`, and AVX2/FMA/BMI2 Fat LTO (`-C target-cpu=x86-64-v3`).
 
 ---
 

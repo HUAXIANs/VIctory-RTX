@@ -183,6 +183,7 @@ dependencies = [
  "darner-loader",
  "darner-pe",
  "darner-shader",
+ "darner-trainer",
  "memchr",
  "tempfile",
  "walkdir",
@@ -231,6 +232,7 @@ dependencies = [
  "darner-pipeline",
  "darner-shader",
  "darner-simd",
+ "darner-trainer",
  "mimalloc",
  "tempfile",
  "tracing",
@@ -249,6 +251,7 @@ dependencies = [
  "darner-loader",
  "darner-pe",
  "darner-simd",
+ "darner-trainer",
  "opus-pure",
  "tempfile",
  "tracing",
@@ -308,6 +311,16 @@ name = "darner-simd"
 version = "0.1.0"
 dependencies = [
  "tracing",
+]
+
+[[package]]
+name = "darner-trainer"
+version = "0.1.0"
+dependencies = [
+ "darner-core",
+ "darner-loader",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]

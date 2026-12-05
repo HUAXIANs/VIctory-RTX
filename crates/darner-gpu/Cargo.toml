@@ -19,6 +19,7 @@ darner-core.workspace = true
 darner-formats.workspace = true
 darner-simd.workspace = true
 darner-pipeline.workspace = true
+darner-trainer.workspace = true
 darner-shader = { workspace = true, features = ["host"] }
 
 [build-dependencies]

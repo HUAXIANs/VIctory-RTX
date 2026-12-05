@@ -801,6 +801,16 @@ pub fn run(
             "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off, DARNER_PROMPTS is not playstation and no PlayStation pad is connected (or DARNER_PROMPTS is xbox)"
         );
     }
+    // Native PC Americas Mod Menu & Trainer (`F4` / `R3 + D-Pad Right`;
+    // `DARNER_TRAINER=0` disables). Installed after imports are bound and
+    // before any title code executes.
+    #[cfg(windows)]
+    if execute && let Some(b) = build {
+        // SAFETY: `image` is mapped, imports are bound, and no title code is running yet.
+        unsafe {
+            darner_trainer::install(image.base(), image.info().size_of_image as usize, b.blake3);
+        }
+    }
     // The known build's graphics heap, for `DARNER_HEAP_TWIN=1` (experimental,
     // off by default): with the switch off, or for another build, nothing
     // changes (`darner-gpu`'s `heap_twin`).

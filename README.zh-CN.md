@@ -1,10 +1,31 @@
-# VIctory-RTX v4.1.4（中文说明）
+# VIctory-RTX v4.2.0（中文说明）
 
-> **[English README](README.md)** · **[最新 Release 下载](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)** · 本仓库**不包含任何游戏文件、密钥或 NVIDIA/AMD 专有 DLL**，所有代码遵循 GPL-3.0-or-later 开源协议，完整保留上游提交与作者署名。
+> **[English README](README.md)** · **[最新 Release 下载](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)** · 本仓库**不包含任何游戏文件、密钥、提取名称表或 NVIDIA/AMD 专有 DLL**，所有代码遵循 GPL-3.0-or-later 开源协议，完整保留上游提交与作者署名。
 
-**VIctory-RTX v4.1.4** 在 `v4.1.0` 无瑕画质基线上全面升级 **DXR 1.1 硬件光追 + 1440p HDR + DLSS 平衡 + 4x Blackwell 多帧生成** 的稳定性、渲染精度与显存效率（已通过 RTX 5070 Ti Laptop 12 GB + Windows 11 26300 实机无损抓帧与开放世界行车验证）：
+**VIctory-RTX v4.2.0** 在 `v4.1.4` 零闪退/低显存/无瑕画质基线上，**原生内置完整 PC 端「Americas 修改器 / 模组菜单」**（完整移植自 PS5 `Americas Menu v0.1.100`，原生集成进 `darner.exe`，无需任何第三方注入器或主机加载器）：
 
-## v4.1.4 新增核心突破（含 v4.1.1–v4.1.3 累计改进）
+## v4.2.0 新增：原生 PC 端 Americas 模组与修改器（`F4` / `R3 + 方向键右`）
+
+- **零侵入原生热键与双语界面**：
+  - 键盘按 **`F4`**、手柄按 **`R3 + 方向键右`** 随时呼出/收起半透明 D3D12 原生叠加面板（SDR 与 HDR PQ 均清晰可读，实时显示坐标、通缉星级、随身/总现金、当前行人/载具池计数与操作提示）。
+  - 支持方向键 / 手柄十字键 / 鼠标点击与滚轮操作；按 **`/`** 或 **`Tab`** 进入实时检索或直接输入名称/十六进制哈希；按 **`L`** 实时切换 **中文 / English**；如需彻底关闭可设置环境变量 `DARNER_TRAINER=0`。
+- **完整 11 大功能模块（Xbox Series `v1.0.2.1` 运行时动态扫描 6,804 个 RAGE 9 原生脚本函数 + 实证引擎钩子）**：
+  1. **玩家选项**：无敌模式、倒地自动复活、一键回血并修车、镜头方向自由飞行（No-Clip，支持 WASD/左摇杆 + 空格/RT 上升 + Ctrl/LT 下降 + Shift/L3 加速与速度调节）、超级跳跃、无限体力、奔跑速度倍率、永不通缉、立即消除通缉、指定 `0–6` 星通缉、通缉 `+1`、隐身、清除动作任务。
+  2. **载具控制**：按名称或 64 位哈希刷出载具（支持自动上车）、载具无敌、瞬移进最近/上一辆载具、瞬间修复、翻正、速度推进/极速氮气、载具跳跃、循环预设涂装、一键关闭全部车门、拆卸部件、旋转飞车。
+  3. **载具改装店（Mod Shop）**：实时读取当前载具 `LookSetDB` / `RecipeDB` 改装件、单项安装/卸载开关、一键性能拉满/全套拉满。
+  4. **位置传送**：分类地标与全局实时检索、向前 `5m/25m`、向上 `+50m`、传送到最近行人旁、保存自定义传送点到 `%LOCALAPPDATA%\darner\locations.txt`。
+  5. **世界与天气**：指定游戏时间（`0–23` 时）、锁定时间、实时读取引擎天气表并切换、下一种天气、时间流速（`0.1x–2.0x`）、行人/载具密度倍率。
+  6. **武器与物品**：按名称或 32 位 JOAAT 哈希发放武器/物品，支持搜索与数量步进。
+  7. **角色模型替换**：一键切换为最近行人，或按模型名称/哈希流式加载并切换。
+  8. **衣柜外观部件**：读取自己或最近行人当前穿戴的全部外观组件信息。
+  9. **金钱管理**：实时读取随身与总现金，支持单事务精确加钱（`+$1,000`、`+$10,000`、`+$100,000`、`+$1,000,000`）。
+  10. **趣味娱乐**：前方冲击波、引爆全部载具、清空附近行人、删除附近载具、清空区域、行人发射炮、黑洞吸力、流星雨。
+  11. **语言与致谢**：中英热切换、重载外部预设表，并保留原作者 **XeMo** 与测试者 **James Reborn** 署名。
+- **合规与外部预设**：仓库内**零游戏名称表**，全部引擎原生函数与天气/改装数据库均在运行时动态解析；用户可在仓库外 `%LOCALAPPDATA%\darner\americas_presets.json` 放置自备预设清单（自动加载），自定义传送点自动保存至 `%LOCALAPPDATA%\darner\locations.txt`。
+
+---
+
+## v4.1.4 核心突破（含 v4.1.1–v4.1.3 累计改进，全部保留）
 
 ### 1. 彻底解决开放世界开车闪退
 - **批次剔除着色器硬件下界保护（`DARNER_CULL_FLOOR_MB=16`，移植自 SandBar `09909814` / ReVIctory `c8e29fa7`）**：在 4 个开放世界剔除计算着色器（`CS_Prop_BatchCull`、`CS_Prop_BatchNoCull`、`CS_Tree_BatchCull`、`CS_Tree_BatchCull_ImposterOnly`）的 1,546 处堆写/原子操作注入硬件级 lane guard（`byte >= 16 MiB`），彻底拦截开车高速流式加载时原子越界破坏 174 MB 堆头引发的静默闪退。
@@ -92,10 +113,10 @@
 ## 快速上手
 
 ### 方式一：单文件 `darner.exe`（推荐）
-1. 从本仓库 [Releases](https://github.com/HUAXIANs/VIctory-RTX/releases/latest) 下载 `VIctory-RTX-v3.1.0-win64.zip` 并解压。
+1. 从本仓库 [Releases](https://github.com/HUAXIANs/VIctory-RTX/releases/latest) 下载 `VIctory-RTX-v4.2.0-win64.zip` 并解压。
 2. 将 `darner.exe` 放到你自己合法拥有的 Xbox Series `1.0.2.1` 游戏目录（与 `game_scarlett_master.exe` 同级）。
 3. 双击 `darner.exe` 启动（首次运行可按提示自动从 NVIDIA 官方 GitHub 下载约 70 MB 的 Streamline DLSS / MFG 组件；原有 `VICTORY_*` 配置和存档自动继承）。
-4. 进游戏后按 **F1** 打开设置菜单，**F3** 开关精简性能面板，**F2** 开关瓶颈提示。
+4. 进游戏后按 **F1** 打开设置菜单，**F2** 开关瓶颈提示，**F3** 开关精简性能面板，**F4**（或手柄 **R3 + 方向键右**）呼出 **Americas PC 修改器**。
 
 ### 方式二：脚本启动器
 ```powershell
@@ -117,5 +138,6 @@ cargo run --release --manifest-path xtask/Cargo.toml -- policy
 - **ZigZagBoi1 / ScarlettPort (`letstalkaboutdune`)** — `#843` 空气探针封顶与 `#839` 镜面逻辑帧同步
 - **[DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox) (`NoLogicAlan`)** — `#151` 近表面洁净探针与限幅
 - **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)** — `#418` 无光追 BVH 构建跳过（`DARNER_BVH_STUB`）、GPU 只读跳回拷与原生浮点降级思路
-- **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)** — CUDA 启动前预热（`DARNER_CUDA_PRELOAD`）
+- **[SandBar-developer/VIctory-SandBar](https://github.com/SandBar-developer/VIctory-SandBar)** — CUDA 启动前预热（`DARNER_CUDA_PRELOAD`）、`DARNER_CULL_FLOOR_MB` 剔除下界防护与后台异步释放
+- **XeMo (`youtube.com/@XeMoOnly`) & James Reborn (`youtube.com/@jamesreborn_official`)** — 原始 Americas PS5 Menu v0.1.100 创意与测试参考
 - **[KyleS98/VIctory-Neo](https://github.com/KyleS98/VIctory-Neo)** — `x86-64-v3` 原生向量化编译与室内反射分析

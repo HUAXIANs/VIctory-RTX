@@ -66,6 +66,14 @@ mod stadia;
 
 #[cfg(any(windows, test))]
 mod menu_pad;
+#[cfg(windows)]
+mod trainer_pad;
+
+/// True while either the F1 settings menu or the F4 Americas trainer menu is open.
+#[inline]
+fn any_overlay_menu_open() -> bool {
+    darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) || darner_trainer::is_menu_open()
+}
 
 /// Whether a PlayStation pad is connected now (DualSense, DualSense Edge or
 /// DualShock 4, on USB or Bluetooth), for the runner's prompt choice
@@ -1045,7 +1053,7 @@ impl Hub {
         let routing = InputRouting {
             one_pad: self.one_pad,
             pads_only: pads_only(),
-            menu_open: darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
+            menu_open: any_overlay_menu_open(),
             scripted,
         };
         let events = self
@@ -3316,7 +3324,7 @@ pub fn refresh_cursor_clip(hwnd: windows_sys::Win32::Foundation::HWND) {
 
 #[cfg(windows)]
 fn current_ui_mode() -> UiMode {
-    let f1_open = darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    let f1_open = any_overlay_menu_open();
     resolve_ui_mode(
         f1_open,
         menu_mouse_enabled(),
@@ -3831,6 +3839,7 @@ mod host {
         shim_slots: [bool; PADS],
         mouse: MouseState,
         menu_pad: menu_pad::MenuPad,
+        trainer_pad: super::trainer_pad::TrainerPad,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -3886,7 +3895,7 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let menu_open = darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = super::any_overlay_menu_open();
             let delta = crate::modules::lifecycle::captured_mouse_delta(menu_open)?;
             let buttons = if menu_open {
                 0
@@ -3900,7 +3909,7 @@ mod host {
         fn overlay(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_XBUTTON1, VK_XBUTTON2};
 
-            let f1_open = darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let f1_open = super::any_overlay_menu_open();
             let prev_f1_open = super::WAS_MENU_OPEN.swap(f1_open, Ordering::Relaxed);
             if f1_open || prev_f1_open {
                 crate::mousehook::sync_vehicle_auto_center_from_env();
@@ -4162,6 +4171,7 @@ mod host {
                     Instant::now,
                     darner_gpu::settings_pad_key,
                 );
+                self.trainer_pad.filter(input, focused());
                 return self.pad_activity.first_pad(
                     &self.pads,
                     Instant::now,
@@ -4174,9 +4184,9 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            // The F1 settings menu takes the keyboard while it is shown.
+            // The F1 settings menu or F4 trainer takes the keyboard while shown.
             if matches!(controls(), Controls::Gamepad | Controls::DualSense)
-                || darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                || super::any_overlay_menu_open()
             {
                 return Vec::new();
             }
