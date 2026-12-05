@@ -52,7 +52,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         float3 p = pow(saturate(c.rgb), PQ_M1);
         c.rgb = pow((PQ_C1 + PQ_C2 * p) / (1 + PQ_C3 * p), PQ_M2);
     }
-    return float4(c.rgb, c.a > 0.5 ? 1.0 : solid);
+    return float4(c.rgb, s2 != 0 ? (c.a * solid) : (c.a > 0.5 ? 1.0 : solid));
 }
 "#;
 
@@ -169,6 +169,42 @@ pub(super) fn draw(
     size: (u32, u32),
     solid: f32,
 ) -> bool {
+    draw_mode(host, list, back, format, (width, height), picture, pitch, at, size, solid, false)
+}
+
+/// Like [`draw`], but uses each pixel's 8-bit alpha channel directly
+/// (multiplied by `opacity`, 0 to 1) for smooth anti-aliased rounded glass
+/// panels and soft drop shadows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_alpha(
+    host: &Host,
+    list: &HostList,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    (width, height): (u32, u32),
+    picture: &ID3D12Resource,
+    pitch: u32,
+    at: (u32, u32),
+    size: (u32, u32),
+    opacity: f32,
+) -> bool {
+    draw_mode(host, list, back, format, (width, height), picture, pitch, at, size, opacity, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mode(
+    host: &Host,
+    list: &HostList,
+    back: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    (width, height): (u32, u32),
+    picture: &ID3D12Resource,
+    pitch: u32,
+    at: (u32, u32),
+    size: (u32, u32),
+    solid: f32,
+    per_pixel_alpha: bool,
+) -> bool {
     if !takes(format) || at.0 >= width || at.1 >= height {
         return false;
     }
@@ -177,7 +213,18 @@ pub(super) fn draw(
     let rtv = host.rtv(Some(back), None);
     let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
     let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && super::hdr_active());
-    let words = [at.0, at.1, pitch, linear, solid.to_bits(), size.0.max(1), size.1.max(1), pq, super::paper_white().to_bits(), 0];
+    let words = [
+        at.0,
+        at.1,
+        pitch,
+        linear,
+        solid.to_bits(),
+        size.0.max(1),
+        size.1.max(1),
+        pq,
+        super::paper_white().to_bits(),
+        u32::from(per_pixel_alpha),
+    ];
     let rect = RECT {
         left: at.0 as i32,
         top: at.1 as i32,

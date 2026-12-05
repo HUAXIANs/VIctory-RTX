@@ -4,6 +4,7 @@
 //! the hooked game update tick (`on_tick`), consuming commands queued by the
 //! D3D12 overlay UI and publishing periodic `Snapshot` updates.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -16,8 +17,8 @@ use crate::memory::{
 use crate::offsets::{BuildOffsets, id, native, offsets_for_blake3};
 use crate::presets::append_saved_location;
 use crate::state::{
-    Command, ModOption, Toggles, WardrobePiece, WeatherItem, hub, is_enabled_env, is_menu_open, latest_pad_sample,
-    presets, reload_saved_locations, set_toast_bi,
+    ClothingCatalogItem, Command, LiveItemEntry, ModOption, SavedOutfit, Toggles, WardrobePiece, WeatherItem, hub,
+    is_enabled_env, is_menu_open, latest_pad_sample, presets, reload_saved_locations, set_toast_bi, set_toast_level,
 };
 
 struct EngineRuntime {
@@ -31,17 +32,26 @@ struct PendingPedSpawn {
     hash: u64,
     label: String,
     as_npc: bool,
+    remove_old: bool,
+    old_ped: usize,
     ticks_left: u32,
 }
 
 struct PendingOutfit {
     handle: u32,
-    target_ped: usize,
-    target_entity_handle: u32,
+    apply_target_ped: usize,
+    apply_target_handle: u32,
     for_nearest: bool,
     ticks_left: u32,
     label_zh: String,
     label_en: String,
+}
+
+struct PendingModQueue {
+    hashes: VecDeque<u32>,
+    total: usize,
+    done: usize,
+    cooldown: u32,
 }
 
 struct TickInternal {
@@ -62,7 +72,9 @@ struct TickInternal {
     pending_spawn_ticks: u32,
     pending_ped_spawn: Option<PendingPedSpawn>,
     pending_outfit: Option<PendingOutfit>,
+    pending_mods: Option<PendingModQueue>,
     weathers_loaded: bool,
+    live_items_loaded: bool,
     meteor_cooldown: u32,
     meteor_rng: u32,
 }
@@ -87,7 +99,9 @@ impl Default for TickInternal {
             pending_spawn_ticks: 0,
             pending_ped_spawn: None,
             pending_outfit: None,
+            pending_mods: None,
             weathers_loaded: false,
+            live_items_loaded: false,
             meteor_cooldown: 0,
             meteor_rng: 0x1357_9bdf,
         }
@@ -176,11 +190,9 @@ pub unsafe fn install(image_base: usize, image_size: usize, build_blake3: &str) 
         return false;
     };
 
-    // Load companion presets and user saved locations up front.
     let p = presets();
     reload_saved_locations();
 
-    // Scan all self-identifying script natives from the mapped PE `.pdata` + `.text`.
     // SAFETY: caller guarantees `[image_base, image_base + image_size)` is the mapped title PE.
     let natives = unsafe { NativeTable::scan_mapped_pe(image_base, image_size) };
     let native_count = natives.len();
@@ -264,10 +276,14 @@ fn run_tick() {
         .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.001, 0.1))
         .unwrap_or(1.0 / 60.0);
 
-    // One-time live weather discovery when entering the world.
+    // One-time live discovery when entering the world.
     if !st.weathers_loaded && tick >= 10 {
         st.weathers_loaded = true;
         refresh_weathers(eng, &mut mem);
+    }
+    if !st.live_items_loaded && tick >= 20 {
+        st.live_items_loaded = true;
+        load_live_items(eng, &mut mem, false);
     }
 
     let toggles = crate::state::toggles();
@@ -301,8 +317,11 @@ fn run_tick() {
     // Poll async ped streaming & CREATE_PED spawn / model swap.
     poll_pending_ped_spawn(eng, &mut mem, &mut st, ped);
 
-    // Poll async Xbox Appearance build & apply (Strip / Remove Category).
+    // Poll async Xbox Appearance build & apply (Strip / Remove Category / Equip Piece / Copy / Outfit).
     poll_appearance_job(eng, &mut mem, &mut st, ped);
+
+    // Poll paced Mod Shop Max Upgrade queue so vehicle look rebuilds cleanly without dropping parts.
+    poll_pending_mods(eng, &mut mem, &mut st, veh, veh_ref);
 
     // Drain & execute queued one-shot commands.
     let queued: Vec<Command> = hub()
@@ -353,7 +372,6 @@ fn current_vehicle(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize) -> Option
     }
     let handle = read_entity_handle(mem, ped)?;
     type GetPedVehFn = unsafe extern "C" fn(u32) -> usize;
-    // SAFETY: verified `get_ped_vehicle_by_handle` (+0x9ebe80) returns `CVehicle*` directly.
     let func: GetPedVehFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_ped_vehicle_by_handle) };
     let v = unsafe { func(handle) };
     if v >= 0x10000 && mem.is_readable(v, 0xa0) {
@@ -407,7 +425,7 @@ fn refresh_weathers(eng: &EngineRuntime, mem: &mut SafeMem) {
         return;
     }
     let p = presets();
-    let mut name_by_hash = std::collections::HashMap::new();
+    let mut name_by_hash = HashMap::new();
     for w in &p.weathers {
         name_by_hash.insert(joaat(w), w.clone());
     }
@@ -428,6 +446,60 @@ fn refresh_weathers(eng: &EngineRuntime, mem: &mut SafeMem) {
     }
 }
 
+/// Dynamically enumerates live registered items in `CInventoryCatalogueManager (+0x9df78e0)`
+/// (`+0x58` array pointer, `+0x60` u16 count, stride `0x68`, `[entry+0]` = item hash).
+fn load_live_items(eng: &EngineRuntime, mem: &mut SafeMem, announce: bool) {
+    let p = presets();
+    let mut name_by_hash: HashMap<u32, String> = HashMap::with_capacity(p.items.len());
+    for it in &p.items {
+        name_by_hash.insert(it.hash, it.name.clone());
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(mgr) = mem.read::<usize>(eng.base + eng.offs.inv_catalogue_mgr)
+        && mgr >= 0x10000
+        && mem.is_readable(mgr, 0x68)
+        && let Some(arr) = mem.read::<usize>(mgr + 0x58)
+        && let Some(count) = mem.read::<u16>(mgr + 0x60)
+        && arr >= 0x10000
+        && count > 0
+        && count <= 8192
+    {
+        for i in 0..count as usize {
+            let entry = arr + i * 0x68;
+            let Some(h) = mem.read::<u32>(entry) else { break };
+            if h == 0 || !seen.insert(h) {
+                continue;
+            }
+            let name = name_by_hash
+                .get(&h)
+                .cloned()
+                .unwrap_or_else(|| format!("物品 0x{h:08X}"));
+            out.push(LiveItemEntry { hash: h, name });
+        }
+    }
+
+    // Merge any preset items not already present so search always covers both live & preset lists.
+    for it in &p.items {
+        if seen.insert(it.hash) {
+            out.push(LiveItemEntry { hash: it.hash, name: it.name.clone() });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    let n = out.len();
+    if let Ok(mut snap) = hub().snapshot.lock() {
+        snap.live_items = out;
+    }
+    if announce {
+        set_toast_bi(
+            format!("已同步游戏实时物品目录（共 {n} 项）"),
+            format!("Synced live item catalogue ({n} items)"),
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Inventory, Transaction Gate (`+0xabb6920`), Weapons/Items & Cash
 // ---------------------------------------------------------------------------
@@ -436,7 +508,6 @@ fn read_cash(eng: &EngineRuntime) -> (i64, i64) {
     type CashFn = unsafe extern "C" fn() -> i64;
     let f_hand: CashFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_cash_hand) };
     let f_total: CashFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_cash_total) };
-    // SAFETY: verified 0-arg cash getters on Xbox build.
     let hand = unsafe { f_hand() };
     let total = unsafe { f_total() };
     (hand, total)
@@ -446,7 +517,6 @@ fn get_ped_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize) -> Opti
     let handle = read_entity_handle(mem, ped)?;
     type GetInvFn = unsafe extern "C" fn(u32) -> usize;
     let get_inv: GetInvFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_ped_inv) };
-    // SAFETY: verified `get_ped_inv` (+0x50ab0d0) returns `CInventory*` directly.
     let inv = unsafe { get_inv(handle) };
     (inv >= 0x10000 && mem.is_readable(inv, 0x20)).then_some(inv)
 }
@@ -481,7 +551,6 @@ fn with_tx_gate_unlocked<R>(eng: &EngineRuntime, mem: &mut SafeMem, f: impl FnOn
         if mem.read::<u32>(gate + blk_off + 8) == Some(0x2aa) {
             let _ = mem.write(gate + blk_off + 8, 0u32);
         }
-        // `word [blk + 0x10] == 0` causes `+0x52d3d60` to compare `""` vs `"http://example.com/"` -> true.
         let _ = mem.write(gate + blk_off + 0x10, 0u16);
     }
 
@@ -512,12 +581,10 @@ fn give_item_with_gate(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, item_
     let func: GiveFn = unsafe { std::mem::transmute(eng.base + eng.offs.give_item_core) };
 
     with_tx_gate_unlocked(eng, mem, |mem| {
-        // Pass 1: clean native call with tx_gate unlocked.
         let mut out_txn: u32 = 0;
         let mut buf1 = CbBuf([0u8; 0x80]);
         let mut buf2 = CbBuf([0u8; 0x80]);
         let mut buf3 = CbBuf([0u8; 0x80]);
-        // SAFETY: signature verified from `+0x4dd290` / `+0x4dd4e0`.
         unsafe {
             func(
                 &mut out_txn,
@@ -535,8 +602,6 @@ fn give_item_with_gate(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, item_
             return out_txn;
         }
 
-        // Pass 2: temporarily spoof `[inv + 8]` (`owner_id`) to `0xc0000001` so `+0x4dd0a0` passes,
-        // restoring original owner_id via `buf1[+0x58]` callback right before commit at `+0x4dd61f`.
         let Some(inv) = get_ped_inventory(eng, mem, ped) else {
             return 0;
         };
@@ -552,8 +617,6 @@ fn give_item_with_gate(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, item_
         let mut buf3 = CbBuf([0u8; 0x80]);
         let noop_bytes = (inv_noop_cb as *const () as usize as u64).to_le_bytes();
         let restore_bytes = (inv_restore_owner_cb as *const () as usize as u64).to_le_bytes();
-        // Exact callback offsets verified at Xbox `+0x4dd5fa..+0x4dd64a`:
-        //   +0x50 = noop, +0x58 = invoked at +0x4dd61f right after 0x4dd0a0, +0x60 = noop.
         buf1.0[0x50..0x58].copy_from_slice(&noop_bytes);
         buf1.0[0x58..0x60].copy_from_slice(&restore_bytes);
         buf1.0[0x60..0x68].copy_from_slice(&noop_bytes);
@@ -588,8 +651,6 @@ struct CashEntry {
     loc_hash: u32,
 }
 
-/// Walks the player's `CInventory` SwissTable (`inv->data +0x60/+0x68`, group stride `0x190`)
-/// to locate live `CASH_ITEM` (`0x7c407083`) item pointers whose `i64` quantity lives at `+0x18`.
 fn find_cash_items_in_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize) -> Vec<CashEntry> {
     let mut found = Vec::new();
     let Some(inv) = get_ped_inventory(eng, mem, ped) else {
@@ -607,7 +668,7 @@ fn find_cash_items_in_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usi
         return found;
     }
 
-    let mut seen_ptrs = std::collections::HashSet::new();
+    let mut seen_ptrs = HashSet::new();
     for g in 0..groups_count {
         let group = groups_ptr + g * 0x190;
         if !mem.is_readable(group, 0x190) {
@@ -618,13 +679,11 @@ fn find_cash_items_in_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usi
             if ctrl < 0 {
                 continue;
             }
-            // Verified at Xbox `+0x5416558`: `bucket = *(usize*)(group + 0x20 + slot * 0x18)`.
             let Some(bucket) = mem.read::<usize>(group + 0x20 + slot * 0x18) else { continue };
             if bucket < 0x10000 || !mem.is_readable(bucket, 0x48) {
                 continue;
             }
 
-            // Layout A (verified at `+0x2ecb9fb` & `+0x2eb6ca0`): bucket holds `(items_arr @ +8, count @ +0x10)`.
             if let Some(items_arr) = mem.read::<usize>(bucket + 0x08)
                 && let Some(items_cnt) = mem.read::<u16>(bucket + 0x10)
                 && items_arr >= 0x10000
@@ -649,7 +708,6 @@ fn find_cash_items_in_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usi
                 }
             }
 
-            // Layout B (fallback): bucket pointer is itself an item struct.
             if let Some(def_ptr) = mem.read::<usize>(bucket + 0x38)
                 && def_ptr >= 0x10000
                 && mem.read::<u32>(def_ptr + 8) == Some(id::CASH_ITEM)
@@ -664,15 +722,17 @@ fn find_cash_items_in_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usi
     found
 }
 
-/// Writes exact on-hand cash directly into `CInventory` (`[cash_item + 0x18]`),
-/// bootstrapping a cash entry via `give_item_with_gate` if the player currently has `$0` and no stack.
-fn set_hand_cash_exact(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, target: i64) -> Result<(i64, i64, i64), (&'static str, &'static str)> {
+fn set_hand_cash_exact(
+    eng: &EngineRuntime,
+    mem: &mut SafeMem,
+    ped: usize,
+    target: i64,
+) -> Result<(i64, i64, i64), (&'static str, &'static str)> {
     let target = target.clamp(0, 999_999_999);
     let (before_hand, _) = read_cash(eng);
 
     let mut entries = find_cash_items_in_inventory(eng, mem, ped);
     if entries.is_empty() && target > 0 {
-        // Player had no cash stack in CInventory yet -> create one via unlocked tx_gate, then rewrite its quantity.
         let _ = give_item_with_gate(eng, mem, ped, id::CASH_ITEM);
         entries = find_cash_items_in_inventory(eng, mem, ped);
     }
@@ -681,7 +741,6 @@ fn set_hand_cash_exact(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, targe
         return Err(("未找到角色背包现金条目（请先进入自由探索状态）", "No cash item entry found in ped inventory"));
     }
 
-    // Order candidates: prefer `CASH_LOC_HAND`, then matching `before_hand`, then remaining entries.
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| {
         let e = &entries[i];
@@ -694,8 +753,6 @@ fn set_hand_cash_exact(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, targe
         }
     });
 
-    // Probe ordered candidates against the game's live `get_cash_hand` getter so we always
-    // update the exact on-hand cash entry and never clobber an unrelated stash bucket.
     let mut final_pair = read_cash(eng);
     let mut verified = false;
     for &idx in &order {
@@ -710,7 +767,6 @@ fn set_hand_cash_exact(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, targe
             verified = true;
             break;
         }
-        // Not the hand-cash bucket -> restore its original balance and try the next candidate.
         let _ = mem.write(e.item_ptr + 0x18, orig_amt);
     }
 
@@ -738,7 +794,52 @@ fn set_entity_velocity(eng: &EngineRuntime, ent_ref: ScriptRef, v: Vec3) {
 }
 
 // ---------------------------------------------------------------------------
-// Mod Shop (`g_VehLookSetDB +0xa922f20` + `ExpandLookSet +0x32ec820`)
+// Vehicle Doors (`get_veh_door_comp +0x4f1bf10` + `set_veh_door_angle +0x1aba480`)
+// ---------------------------------------------------------------------------
+
+fn set_vehicle_door_state(eng: &EngineRuntime, mem: &mut SafeMem, veh: usize, door_id: i32, open: bool) -> bool {
+    let Some(handle) = read_entity_handle(mem, veh) else {
+        return false;
+    };
+    type GetDoorCompFn = unsafe extern "C" fn(u32) -> usize;
+    type SetDoorAngleFn = unsafe extern "C" fn(usize, f32, u32, *mut u32, usize, u8);
+    let get_comp: GetDoorCompFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_veh_door_comp) };
+    let set_angle: SetDoorAngleFn = unsafe { std::mem::transmute(eng.base + eng.offs.set_veh_door_angle) };
+
+    let comp = unsafe { get_comp(handle) };
+    if comp < 0x10000 || !mem.is_readable(comp, 0x38) {
+        return false;
+    }
+    let count = mem.read::<i32>(comp + 0x24).unwrap_or(0);
+    let arr = mem.read::<usize>(comp + 0x30).unwrap_or(0);
+    if count <= 0 || count > 64 || arr < 0x10000 {
+        return false;
+    }
+
+    let angle = if open { 1.0f32 } else { 0.0f32 };
+    let instant = if open { 0u8 } else { 1u8 };
+    let mut changed = false;
+    for i in 0..count as usize {
+        let part = arr + i * 0xc0;
+        if !mem.is_readable(part, 0x70) {
+            break;
+        }
+        let pid = mem.read::<i32>(part + 0x60).unwrap_or(-1);
+        if door_id < 0 || pid == door_id {
+            let mut flags = 0u32;
+            // SAFETY: verified signature from Xbox `+0x1aba410..+0x1aba437`.
+            unsafe { set_angle(part, angle, 0, &mut flags as *mut u32, 0, instant) };
+            changed = true;
+            if door_id >= 0 {
+                break;
+            }
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Mod Shop (`g_VehLookSetDB +0xa922f20`, `ExpandLookSet +0x32ec820`, Force Refresh)
 // ---------------------------------------------------------------------------
 
 #[repr(C, align(16))]
@@ -748,6 +849,32 @@ struct ExpandLookSetOut {
     ptr: *mut u32,
 }
 
+fn force_refresh_vehicle_look(eng: &EngineRuntime, mem: &mut SafeMem, veh: usize) -> bool {
+    let Some(veh_handle) = read_entity_handle(mem, veh) else {
+        return false;
+    };
+    type GetVehLookFn = unsafe extern "C" fn(u32) -> usize;
+    let get_look: GetVehLookFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_veh_look_comp) };
+    let look_comp = unsafe { get_look(veh_handle) };
+    if look_comp < 0x10000 || !mem.is_readable(look_comp, 0x4f0) {
+        return false;
+    }
+    // Verified at Xbox `+0x3d1e985..+0x3d1e995`: calls `vtable[4](look_comp)` and sets `look_comp[+0x4e9] |= 2`.
+    if let Some(vtbl) = mem.read::<usize>(look_comp)
+        && vtbl >= 0x10000
+        && let Some(commit_fn_addr) = mem.read::<usize>(vtbl + 0x20)
+        && commit_fn_addr >= 0x10000
+    {
+        type CommitFn = unsafe extern "C" fn(usize);
+        let commit: CommitFn = unsafe { std::mem::transmute(commit_fn_addr) };
+        unsafe { commit(look_comp) };
+    }
+    if let Some(flags) = mem.read::<u8>(look_comp + 0x4e9) {
+        let _ = mem.write(look_comp + 0x4e9, flags | 2);
+    }
+    true
+}
+
 fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh_ref: ScriptRef) {
     let Some(v) = veh else {
         if let Ok(mut s) = hub().snapshot.lock() {
@@ -755,12 +882,12 @@ fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh
             s.mod_status_zh = "请先进入一辆载具".to_string();
             s.mod_status_en = "Sit in a vehicle first".to_string();
         }
-        set_toast_bi("改装店：请先进入一辆载具", "Mod Shop: sit in a vehicle first");
+        set_toast_level(2, "改装店：请先进入一辆载具", "Mod Shop: sit in a vehicle first");
         return;
     };
 
     let mut options = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let p = presets();
 
     let check_fitted = |h: u32| -> bool {
@@ -773,7 +900,7 @@ fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh
         }
     };
 
-    let push_recipe = |options: &mut Vec<ModOption>, seen: &mut std::collections::HashSet<u32>, h: u32, cat_hash: u32| {
+    let push_recipe = |options: &mut Vec<ModOption>, seen: &mut HashSet<u32>, h: u32, cat_hash: u32| {
         if h == 0 || !seen.insert(h) {
             return;
         }
@@ -787,8 +914,7 @@ fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh
 
     let recipe_base = mem.read::<usize>(eng.base + eng.offs.recipe_db).unwrap_or(0);
 
-    // Strategy 1 (exact Xbox path): look up this vehicle's LookSet hash via `get_veh_look_comp (+0x4e68150)`,
-    // locate it inside `g_VehLookSetDB (+0xa922f20)`, and expand its compatible recipes via `ExpandLookSet (+0x32ec820)`.
+    // Strategy 1: exact Xbox LookSet expansion for the current vehicle.
     if let Some(veh_handle) = read_entity_handle(mem, v)
         && recipe_base >= 0x10000
     {
@@ -823,7 +949,6 @@ fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh
                     let expand: ExpandFn = unsafe { std::mem::transmute(eng.base + eng.offs.expand_look_set) };
                     let rfree: RageFreeFn = unsafe { std::mem::transmute(eng.base + eng.offs.rage_free) };
                     let mut out = ExpandLookSetOut { capacity: 0, count: 0, ptr: std::ptr::null_mut() };
-                    // SAFETY: `entry` validated in `g_VehLookSetDB`, `ExpandLookSet` allocates via `rage_alloc` at `+0x4d9c140`.
                     unsafe { expand(entry, &mut out as *mut ExpandLookSetOut) };
                     if !out.ptr.is_null() && out.count > 0 && out.count <= 2048 {
                         for k in 0..out.count as usize {
@@ -840,7 +965,7 @@ fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh
         }
     }
 
-    // Strategy 2: walk live `g_VehRecipeDB (+0xab83eb8)` for recipes registered on this build.
+    // Strategy 2: walk live `g_VehRecipeDB (+0xab83eb8)`.
     if recipe_base >= 0x10000
         && let Some(vr_db) = mem.read::<usize>(eng.base + eng.offs.veh_recipe_db)
         && vr_db >= 0x10000
@@ -866,7 +991,7 @@ fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh
         }
     }
 
-    // Strategy 3: include companion presets recipes if the vehicle LookSet yielded few items.
+    // Strategy 3: companion presets recipes fallback.
     if options.len() < 24 && !p.recipes.is_empty() {
         let mut sorted: Vec<(u32, &String)> = p.recipes.iter().map(|(&h, n)| (h, n)).collect();
         sorted.sort_by(|a, b| a.1.cmp(b.1));
@@ -889,37 +1014,81 @@ fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh
     );
 }
 
-// ---------------------------------------------------------------------------
-// Wardrobe & Naked Strip (Xbox `get_ped_comp7 +0x50a16e0` + Appearance Pipeline)
-// ---------------------------------------------------------------------------
-
-fn read_wardrobe_pieces(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usize, for_nearest: bool) {
-    let (target_zh, target_en) = if for_nearest { ("最近行人", "Nearest Ped") } else { ("自己", "Me") };
-    let Some(handle) = read_entity_handle(mem, target_ped) else {
-        set_toast_bi("衣柜：角色句柄无效", "Wardrobe: invalid ped");
+fn poll_pending_mods(
+    eng: &EngineRuntime,
+    mem: &mut SafeMem,
+    st: &mut TickInternal,
+    veh: Option<usize>,
+    veh_ref: ScriptRef,
+) {
+    let Some(mut q) = st.pending_mods.take() else {
         return;
     };
+    let Some(v) = veh else {
+        if let Ok(mut s) = hub().snapshot.lock() {
+            s.mod_upgrade_progress = None;
+        }
+        return;
+    };
+    if !veh_ref.is_valid() {
+        if let Ok(mut s) = hub().snapshot.lock() {
+            s.mod_upgrade_progress = None;
+        }
+        return;
+    }
+    if q.cooldown > 0 {
+        q.cooldown -= 1;
+        st.pending_mods = Some(q);
+        return;
+    }
+
+    if let Some(h) = q.hashes.pop_front() {
+        invoke_void(eng, native::ADD_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(h)]);
+        q.done += 1;
+        q.cooldown = 8; // paced ~130 ms spacing so vehicle look rebuilds cleanly
+        if let Ok(mut s) = hub().snapshot.lock() {
+            if let Some(opt) = s.mod_options.iter_mut().find(|o| o.hash == h) {
+                opt.fitted = true;
+            }
+            s.mod_upgrade_progress = Some((q.done, q.total));
+        }
+        if q.hashes.is_empty() {
+            force_refresh_vehicle_look(eng, mem, v);
+            if let Ok(mut s) = hub().snapshot.lock() {
+                s.mod_upgrade_progress = None;
+            }
+            set_toast_bi(
+                format!("改装拉满完成：已应用 {} 项并刷新外观", q.done),
+                format!("Max upgrade complete: {} recipes applied", q.done),
+            );
+        } else {
+            set_toast_level(
+                1,
+                format!("正在安装改装件 {}/{}...", q.done, q.total),
+                format!("Installing upgrades {}/{}...", q.done, q.total),
+            );
+            st.pending_mods = Some(q);
+        }
+    } else if let Ok(mut s) = hub().snapshot.lock() {
+        s.mod_upgrade_progress = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wardrobe, Naked Strip, Clothing Picker & Outfits (Xbox Appearance Pipeline)
+// ---------------------------------------------------------------------------
+
+fn read_wardrobe_pieces_vec(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usize) -> Option<Vec<WardrobePiece>> {
+    let handle = read_entity_handle(mem, target_ped)?;
     type GetComp7Fn = unsafe extern "C" fn(u32) -> usize;
     let func: GetComp7Fn = unsafe { std::mem::transmute(eng.base + eng.offs.get_ped_comp7) };
-    // SAFETY: verified `get_ped_comp7` = `+0x50a16e0` (component slot 7).
     let comp7 = unsafe { func(handle) };
     if comp7 < 0x10000 || !mem.is_readable(comp7, 0x1a0) {
-        set_toast_bi("衣柜：该角色没有外观组件", "Wardrobe: ped has no appearance component");
-        return;
+        return None;
     }
     let count = mem.read::<u32>(comp7 + 0x160).unwrap_or(0) as usize;
     if count == 0 || count > 256 {
-        if let Ok(mut s) = hub().snapshot.lock() {
-            s.wardrobe_pieces.clear();
-            s.wardrobe_target_zh = target_zh.to_string();
-            s.wardrobe_target_en = target_en.to_string();
-            s.wardrobe_target_is_nearest = for_nearest;
-        }
-        set_toast_bi(
-            format!("衣柜：{target_zh}当前有 0 件可读取穿戴"),
-            format!("Wardrobe: 0 pieces on {target_en}"),
-        );
-        return;
+        return Some(Vec::new());
     }
 
     let p = presets();
@@ -927,7 +1096,6 @@ fn read_wardrobe_pieces(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usiz
     for idx in 0..count {
         let chunk_idx = idx / 3;
         let slot_idx = idx % 3;
-        // Verified Xbox inline chunk pointer array starting directly at `comp7 + 0x168`.
         let Some(chunk) = mem.read::<usize>(comp7 + 0x168 + chunk_idx * 8) else { break };
         if chunk < 0x10000 || !mem.is_readable(chunk + slot_idx * 0x28, 0x28) {
             continue;
@@ -964,7 +1132,15 @@ fn read_wardrobe_pieces(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usiz
             || low.contains("teeth");
         pieces.push(WardrobePiece { category_hash: cat_hash, piece_hash, name, is_body });
     }
+    Some(pieces)
+}
 
+fn read_wardrobe_pieces(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usize, for_nearest: bool) {
+    let (target_zh, target_en) = if for_nearest { ("最近行人", "Nearest Ped") } else { ("自己", "Me") };
+    let Some(pieces) = read_wardrobe_pieces_vec(eng, mem, target_ped) else {
+        set_toast_level(2, "衣柜：该角色没有外观组件", "Wardrobe: ped has no appearance component");
+        return;
+    };
     let n = pieces.len();
     if let Ok(mut s) = hub().snapshot.lock() {
         s.wardrobe_pieces = pieces;
@@ -975,6 +1151,90 @@ fn read_wardrobe_pieces(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usiz
     set_toast_bi(
         format!("衣柜：已读取{target_zh}的 {n} 件穿戴"),
         format!("Wardrobe: {n} pieces ({target_en})"),
+    );
+}
+
+/// Enumerates live clothing pieces from Xbox `g_ClothingDB (+0xab566c0)` SwissTable
+/// (`table+0x10` items_base stride `0x58`, `table+0x18` groups_count, `table+0x20` groups_ptr stride `0xd0`).
+fn load_clothing_catalog(eng: &EngineRuntime, mem: &mut SafeMem) {
+    let p = presets();
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(table_arr) = mem.read::<usize>(eng.base + eng.offs.clothing_db)
+        && table_arr >= 0x10000
+        && mem.is_readable(table_arr, 0x30)
+    {
+        let items_base = mem.read::<usize>(table_arr + 0x10).unwrap_or(0);
+        let groups_count = mem.read::<u32>(table_arr + 0x18).unwrap_or(0) as usize;
+        let groups_ptr = mem.read::<usize>(table_arr + 0x20).unwrap_or(0);
+        if items_base >= 0x10000 && groups_ptr >= 0x10000 && groups_count > 0 && groups_count <= 4096 {
+            for g in 0..groups_count {
+                let group = groups_ptr + g * 0xd0;
+                if !mem.is_readable(group, 0xd0) {
+                    break;
+                }
+                for slot in 0..16usize {
+                    let Some(ctrl) = mem.read::<i8>(group + slot) else { break };
+                    if ctrl < 0 {
+                        continue;
+                    }
+                    let slot_addr = group + 0x10 + slot * 12;
+                    let Some(piece_hash) = mem.read::<u32>(slot_addr) else { continue };
+                    let Some(idx) = mem.read::<u32>(slot_addr + 4) else { continue };
+                    if piece_hash == 0 || !seen.insert(piece_hash) {
+                        continue;
+                    }
+                    let item_ptr = items_base + (idx as usize) * 0x58;
+                    let cat_hash = if mem.is_readable(item_ptr, 0x20) {
+                        mem.read::<u32>(item_ptr + 0x18).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let name = p
+                        .lookup_clothing_name(piece_hash)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("服装 0x{piece_hash:08X}"));
+                    items.push(ClothingCatalogItem { piece_hash, category_hash: cat_hash, name });
+                    if items.len() >= 2500 {
+                        break;
+                    }
+                }
+                if items.len() >= 2500 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback/supplement: resolve companion clothing hashes via `cloth_lookup (+0x65fb0)` if live walk was small.
+    if items.len() < 64 && !p.clothing.is_empty() {
+        type ClothLookupFn = unsafe extern "C" fn(u8, u32) -> usize;
+        let lookup: ClothLookupFn = unsafe { std::mem::transmute(eng.base + eng.offs.cloth_lookup) };
+        for (&h, name) in p.clothing.iter().take(2000) {
+            if !seen.insert(h) {
+                continue;
+            }
+            let ptr = unsafe { lookup(0, h) };
+            let cat_hash = if ptr >= 0x10000 && mem.is_readable(ptr, 0x20) {
+                mem.read::<u32>(ptr + 0x18).unwrap_or(0)
+            } else {
+                0
+            };
+            if ptr >= 0x10000 {
+                items.push(ClothingCatalogItem { piece_hash: h, category_hash: cat_hash, name: name.clone() });
+            }
+        }
+    }
+
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    let n = items.len();
+    if let Ok(mut s) = hub().snapshot.lock() {
+        s.clothing_catalog = items;
+    }
+    set_toast_bi(
+        format!("服装库：已读取 {n} 件可穿戴单品"),
+        format!("Clothing catalog: {n} pieces loaded"),
     );
 }
 
@@ -992,19 +1252,21 @@ fn start_appearance_job(
     eng: &EngineRuntime,
     mem: &mut SafeMem,
     st: &mut TickInternal,
-    target_ped: usize,
+    source_ped: usize,
+    apply_ped: usize,
     for_nearest: bool,
     capture_mode: u8,
     remove_cat: Option<u32>,
+    add_pieces: &[u32],
     label_zh: String,
     label_en: String,
 ) {
     if st.pending_outfit.is_some() {
-        set_toast_bi("衣柜：上一套外观仍在加载中，请稍候", "Wardrobe: previous outfit is still loading");
+        set_toast_level(1, "衣柜：上一套外观仍在加载中，请稍候", "Wardrobe: previous outfit is still loading");
         return;
     }
-    let Some(target_entity_handle) = read_entity_handle(mem, target_ped) else {
-        set_toast_bi("衣柜：目标角色无效", "Wardrobe: invalid target ped");
+    let Some(apply_target_handle) = read_entity_handle(mem, apply_ped) else {
+        set_toast_level(2, "衣柜：目标角色无效", "Wardrobe: invalid target ped");
         return;
     };
 
@@ -1012,36 +1274,37 @@ fn start_appearance_job(
     type LookupSlotFn = unsafe extern "C" fn(u32) -> usize;
     type CapturePedFn = unsafe extern "C" fn(usize, u32, u8) -> u8;
     type RemoveCatFn = unsafe extern "C" fn(u32, u32, usize) -> u8;
+    type AddPieceFn = unsafe extern "C" fn(u32, *const [u32; 3], u8, u8) -> u8;
     type BuildFn = unsafe extern "C" fn(u32, u32, *const RageCallback, *const RageCallback) -> u8;
 
     let new_req: NewReqFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_new_req) };
     let lookup_slot: LookupSlotFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_lookup_slot) };
     let capture_ped: CapturePedFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_capture_ped) };
     let remove_cat_fn: RemoveCatFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_remove_cat) };
+    let add_piece_fn: AddPieceFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_add_piece) };
     let build_fn: BuildFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_build) };
 
     let mut handle: u32 = 0;
     let mut reused: u8 = 0;
     unsafe { new_req(&mut handle, &mut reused, 2) };
     if handle == 0 || handle == u32::MAX {
-        set_toast_bi("衣柜：无可用外观槽位", "Wardrobe: no free appearance slot");
+        set_toast_level(2, "衣柜：无可用外观槽位", "Wardrobe: no free appearance slot");
         return;
     }
 
     let slot = unsafe { lookup_slot(handle) };
     if slot < 0x10000 || !mem.is_readable(slot, 0x80) || mem.read::<u8>(slot + 0x7c).unwrap_or(1) != 0 {
         release_appearance_handle(eng, handle);
-        set_toast_bi("衣柜：外观槽位当前不可用", "Wardrobe: appearance slot not usable");
+        set_toast_level(2, "衣柜：外观槽位当前不可用", "Wardrobe: appearance slot not usable");
         return;
     }
-    // Mark slot `in_use` (`[slot + 0x7b] = 1`), matching Xbox & PS5 appearance manager contract.
     let _ = mem.write(slot + 0x7b, 1u8);
 
-    // `capture_mode = 0`: body, head & hair only (Strip). `capture_mode = 2`: full current outfit.
-    let captured = unsafe { capture_ped(target_ped, handle, capture_mode) };
+    // `capture_mode = 0`: body, head & hair only (Strip). `capture_mode = 2`: full outfit.
+    let captured = unsafe { capture_ped(source_ped, handle, capture_mode) };
     if captured == 0 {
         release_appearance_handle(eng, handle);
-        set_toast_bi("衣柜：无法读取该角色外观", "Wardrobe: could not capture ped look");
+        set_toast_level(2, "衣柜：无法读取该角色外观", "Wardrobe: could not capture ped look");
         return;
     }
 
@@ -1049,9 +1312,33 @@ fn start_appearance_job(
         let removed = unsafe { remove_cat_fn(handle, cat, 0) };
         if removed == 0 {
             release_appearance_handle(eng, handle);
-            set_toast_bi(
+            set_toast_level(
+                2,
                 "衣柜：该部件不在当前穿戴中（请重新读取列表）",
                 "Wardrobe: piece not in current look (refresh list)",
+            );
+            return;
+        }
+    }
+
+    if !add_pieces.is_empty() {
+        let mut accepted = 0usize;
+        for &piece_hash in add_pieces {
+            if piece_hash == 0 {
+                continue;
+            }
+            let desc = [piece_hash, 0u32, 0u32];
+            // SAFETY: verified Xbox `appearance_add_piece (+0x2775560)(handle, &[piece, variant, flags], 0, 0)`.
+            if unsafe { add_piece_fn(handle, &desc as *const [u32; 3], 0, 0) } != 0 {
+                accepted += 1;
+            }
+        }
+        if accepted == 0 {
+            release_appearance_handle(eng, handle);
+            set_toast_level(
+                2,
+                "衣柜：该服装单品不兼容当前角色骨架",
+                "Wardrobe: clothing piece not accepted for this character",
             );
             return;
         }
@@ -1078,14 +1365,14 @@ fn start_appearance_job(
     let started = unsafe { build_fn(handle, 1, &ok_cb as *const RageCallback, &fail_cb as *const RageCallback) };
     if started == 0 {
         release_appearance_handle(eng, handle);
-        set_toast_bi("衣柜：启动外观构建失败", "Wardrobe: appearance build failed to start");
+        set_toast_level(2, "衣柜：启动外观构建失败", "Wardrobe: appearance build failed to start");
         return;
     }
 
     st.pending_outfit = Some(PendingOutfit {
         handle,
-        target_ped,
-        target_entity_handle,
+        apply_target_ped: apply_ped,
+        apply_target_handle,
         for_nearest,
         ticks_left: 360,
         label_zh: label_zh.clone(),
@@ -1094,7 +1381,7 @@ fn start_appearance_job(
     if let Ok(mut s) = hub().snapshot.lock() {
         s.wardrobe_busy = true;
     }
-    set_toast_bi(format!("正在应用：{label_zh}..."), format!("Applying: {label_en}..."));
+    set_toast_level(1, format!("正在构建并应用：{label_zh}..."), format!("Building: {label_en}..."));
 }
 
 fn poll_appearance_job(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickInternal, player_ped: usize) {
@@ -1108,12 +1395,11 @@ fn poll_appearance_job(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickInte
             st.pending_outfit = Some(job);
             return;
         }
-        // Timed out.
         release_appearance_handle(eng, job.handle);
         if let Ok(mut s) = hub().snapshot.lock() {
             s.wardrobe_busy = false;
         }
-        set_toast_bi("衣柜：外观加载超时", "Wardrobe: outfit build timed out");
+        set_toast_level(2, "衣柜：外观构建超时", "Wardrobe: outfit build timed out");
         return;
     }
 
@@ -1125,11 +1411,11 @@ fn poll_appearance_job(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickInte
     if cb_state == 1 {
         let target = if !job.for_nearest {
             Some(player_ped)
-        } else if job.target_ped >= 0x10000
-            && mem.is_readable(job.target_ped, 0xa0)
-            && read_entity_handle(mem, job.target_ped) == Some(job.target_entity_handle)
+        } else if job.apply_target_ped >= 0x10000
+            && mem.is_readable(job.apply_target_ped, 0xa0)
+            && read_entity_handle(mem, job.apply_target_ped) == Some(job.apply_target_handle)
         {
-            Some(job.target_ped)
+            Some(job.apply_target_ped)
         } else {
             None
         };
@@ -1144,18 +1430,20 @@ fn poll_appearance_job(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickInte
                 read_wardrobe_pieces(eng, mem, ped_ptr, job.for_nearest);
                 set_toast_bi(format!("已完成：{}", job.label_zh), format!("Applied: {}", job.label_en));
             } else {
-                set_toast_bi(
+                set_toast_level(
+                    2,
                     format!("衣柜：应用失败（{}）", job.label_zh),
                     format!("Wardrobe: apply failed ({})", job.label_en),
                 );
             }
         } else {
             release_appearance_handle(eng, job.handle);
-            set_toast_bi("衣柜：目标行人已离开", "Wardrobe: target ped no longer valid");
+            set_toast_level(2, "衣柜：目标行人已离开", "Wardrobe: target ped no longer valid");
         }
     } else {
         release_appearance_handle(eng, job.handle);
-        set_toast_bi(
+        set_toast_level(
+            2,
             format!("衣柜：构建失败（{}）", job.label_zh),
             format!("Wardrobe: build failed ({})", job.label_en),
         );
@@ -1171,7 +1459,8 @@ fn poll_pending_ped_spawn(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickI
         return;
     };
     if job.ticks_left == 0 {
-        set_toast_bi(
+        set_toast_level(
+            2,
             format!("模型加载超时或未注册：{}", job.label),
             format!("Model load timed out / not registered: {}", job.label),
         );
@@ -1179,7 +1468,6 @@ fn poll_pending_ped_spawn(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickI
     }
     job.ticks_left -= 1;
 
-    // Retry every 3 ticks so streaming has time to commit the archetype.
     if job.ticks_left % 3 == 0 {
         invoke_void(eng, native::REQUEST_MODEL, &[job.hash]);
         if let Some(pos) = read_entity_pos(mem, ped) {
@@ -1187,7 +1475,6 @@ fn poll_pending_ped_spawn(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickI
             let spawn_pos = Vec3::new(pos.x + fwd.x * 2.2, pos.y + fwd.y * 2.2, pos.z + 0.15);
             let heading = fwd.y.atan2(fwd.x).to_degrees();
             let [plo, phi] = vec3_slots(spawn_pos);
-            // Verified at Xbox `+0x4c132f0`: 6 u64 slots `[pos_lo, pos_hi, f32(heading), model_hash, 0, 0]`.
             if let Some(ret) = invoke_raw(
                 eng,
                 native::CREATE_PED,
@@ -1196,13 +1483,15 @@ fn poll_pending_ped_spawn(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickI
             {
                 if job.as_npc {
                     invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[ret[0], ret[1]]);
-                    set_toast_bi(
-                        format!("已刷出 NPC：{}", job.label),
-                        format!("Spawned NPC: {}", job.label),
-                    );
+                    set_toast_bi(format!("已刷出 NPC：{}", job.label), format!("Spawned NPC: {}", job.label));
                 } else {
                     invoke_void(eng, native::CHANGE_PLAYER_PED, &[0, ret[0], ret[1], 0, 0, 0]);
                     invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[ret[0], ret[1]]);
+                    if job.remove_old && job.old_ped >= 0x10000 && mem.is_readable(job.old_ped, 0xa0) {
+                        type DelEntFn = unsafe extern "C" fn(usize, u8);
+                        let del: DelEntFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_entity) };
+                        unsafe { del(job.old_ped, 0) };
+                    }
                     set_toast_bi(
                         format!("已切换角色模型：{}", job.label),
                         format!("Swapped model -> {}", job.label),
@@ -1367,7 +1656,7 @@ fn execute_command(
                     format!("Teleported to nearest ped ({:.0}, {:.0})", op.x, op.y),
                 );
             } else {
-                set_toast_bi("250 米内未找到其他行人", "No ped found within 250m");
+                set_toast_level(2, "250 米内未找到其他行人", "No ped found within 250m");
             }
         }
         Command::SaveCurrentLocation => {
@@ -1381,19 +1670,18 @@ fn execute_command(
                             format!("Saved spot ({:.1}, {:.1}, {:.1})", pos.x, pos.y, pos.z),
                         );
                     }
-                    Err(e) => set_toast_bi(format!("保存坐标失败：{e}"), format!("Save failed: {e}")),
+                    Err(e) => set_toast_level(2, format!("保存坐标失败：{e}"), format!("Save failed: {e}")),
                 }
             }
         }
         Command::SpawnVehicle { hash, label } => {
             st.pending_spawn_handle = mem.read::<u32>(eng.base + eng.offs.cheat_last_veh_handle);
-            st.pending_spawn_ticks = 240; // ~4 seconds async streaming watch
+            st.pending_spawn_ticks = 240;
             invoke_void(eng, native::REQUEST_MODEL, &[hash]);
             type SpawnFn = unsafe extern "C" fn(u64);
             let f: SpawnFn = unsafe { std::mem::transmute(eng.base + eng.offs.cheat_spawn_vehicle) };
-            // SAFETY: built-in GTA VI vehicle cheat spawner taking 64-bit model hash.
             unsafe { f(hash) };
-            set_toast_bi(format!("正在刷出载具：{label}"), format!("Spawning vehicle: {label}"));
+            set_toast_level(1, format!("正在刷出载具：{label}"), format!("Spawning vehicle: {label}"));
         }
         Command::WarpNearestVehicle => {
             if let Some(my_pos) = read_entity_pos(mem, ped)
@@ -1409,7 +1697,7 @@ fn execute_command(
                     set_toast_bi("已传送进入最近载具", "Warped into nearest vehicle");
                 }
             } else {
-                set_toast_bi("150 米内未找到可用载具", "No vehicle within 150m");
+                set_toast_level(2, "150 米内未找到可用载具", "No vehicle within 150m");
             }
         }
         Command::WarpLastVehicle => {
@@ -1424,7 +1712,7 @@ fn execute_command(
                 );
                 set_toast_bi("已返回上一辆载具", "Warped into last vehicle");
             } else {
-                set_toast_bi("没有记录到上一辆载具", "No last vehicle recorded");
+                set_toast_level(2, "没有记录到上一辆载具", "No last vehicle recorded");
             }
         }
         Command::FixVehicle => {
@@ -1437,7 +1725,7 @@ fn execute_command(
                 }
                 set_toast_bi("载具已完全修复", "Vehicle repaired");
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::FlipVehicle => {
@@ -1447,7 +1735,6 @@ fn execute_command(
                 let fwd = read_entity_forward(mem, v).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
                 let yaw = fwd.y.atan2(fwd.x);
                 let (cy, sy) = (yaw.cos(), yaw.sin());
-                // Write clean upright orthonormal basis into [v+0x40..0x70] then teleport +0.8m up.
                 let _ = mem.write(v + 0x40, sy);
                 let _ = mem.write(v + 0x44, -cy);
                 let _ = mem.write(v + 0x48, 0.0f32);
@@ -1460,7 +1747,7 @@ fn execute_command(
                 teleport_entity(mem, v, Vec3::new(pos.x, pos.y, pos.z + 0.8));
                 set_toast_bi("载具已翻正", "Vehicle flipped upright");
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::SpeedBoost(speed) => {
@@ -1469,9 +1756,9 @@ fn execute_command(
                 && let Some(fwd) = read_entity_forward(mem, v)
             {
                 set_entity_velocity(eng, veh_ref, Vec3::new(fwd.x * speed, fwd.y * speed, fwd.z * speed + 0.5));
-                set_toast_bi(format!("载具氮气加速 +{speed:.0} m/s"), format!("Boost +{speed:.0} m/s"));
+                set_toast_bi(format!("载具氮气加速 +{speed:.0} 米/秒"), format!("Boost +{speed:.0} m/s"));
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::VehicleJump(vz) => {
@@ -1482,7 +1769,24 @@ fn execute_command(
                 set_entity_velocity(eng, veh_ref, Vec3::new(fwd.x * 12.0, fwd.y * 12.0, vz));
                 set_toast_bi("载具起跳！", "Vehicle jump!");
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
+            }
+        }
+        Command::SetEngineOn(on) => {
+            if veh_ref.is_valid() {
+                // Verified native `SET_VEHICLE_ENGINE_ON (0x3465d18749b305eb)`: (veh_ref, on, instant=1, disable_auto=!on).
+                invoke_void(
+                    eng,
+                    native::SET_VEHICLE_ENGINE_ON,
+                    &[veh_ref.lo, veh_ref.hi, u64::from(on), 1, u64::from(!on)],
+                );
+                if on {
+                    set_toast_bi("载具引擎已启动", "Vehicle engine started");
+                } else {
+                    set_toast_bi("载具引擎已熄火关闭", "Vehicle engine turned off");
+                }
+            } else {
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::NextVehiclePreset => {
@@ -1497,10 +1801,10 @@ fn execute_command(
                     let name = p.lookup_preset_name(h).unwrap_or("preset");
                     set_toast_bi(format!("已切换涂装预设：{name}"), format!("Preset: {name}"));
                 } else {
-                    set_toast_bi("未加载预设库文件", "No preset list loaded");
+                    set_toast_level(2, "未加载预设库文件", "No preset list loaded");
                 }
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::ApplyVehiclePreset(h) => {
@@ -1508,15 +1812,49 @@ fn execute_command(
                 invoke_void(eng, native::SET_VEHICLE_PRESET, &[veh_ref.lo, veh_ref.hi, u64::from(h)]);
                 set_toast_bi(format!("已应用涂装预设 0x{h:08X}"), format!("Applied preset 0x{h:08X}"));
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
+            }
+        }
+        Command::OpenVehicleDoor(door) => {
+            if let Some(v) = veh {
+                if set_vehicle_door_state(eng, mem, v, door, true) {
+                    set_toast_bi(format!("已打开第 {door} 号车门/盖板"), format!("Opened door/part #{door}"));
+                } else {
+                    set_toast_level(2, format!("该载具无第 {door} 号车门"), format!("Door #{door} not found on vehicle"));
+                }
+            } else {
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
+            }
+        }
+        Command::CloseVehicleDoor(door) => {
+            if let Some(v) = veh {
+                let ok = set_vehicle_door_state(eng, mem, v, door, false);
+                if ok {
+                    set_toast_bi(format!("已关闭第 {door} 号车门/盖板"), format!("Closed door/part #{door}"));
+                } else {
+                    set_toast_level(2, format!("该载具无第 {door} 号车门"), format!("Door #{door} not found on vehicle"));
+                }
+            } else {
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
+            }
+        }
+        Command::OpenAllDoors => {
+            if let Some(v) = veh {
+                let _ = set_vehicle_door_state(eng, mem, v, -1, true);
+                set_toast_bi("已打开全部车门与机盖/后备箱", "Opened all vehicle doors");
+            } else {
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::ShutAllDoors => {
-            if veh_ref.is_valid() {
-                invoke_void(eng, native::SET_VEHICLE_DOOR_SHUT, &[veh_ref.lo, veh_ref.hi, 1]);
-                set_toast_bi("已关闭所有车门", "Shut all vehicle doors");
+            if let Some(v) = veh {
+                let _ = set_vehicle_door_state(eng, mem, v, -1, false);
+                if veh_ref.is_valid() {
+                    invoke_void(eng, native::SET_VEHICLE_DOOR_SHUT, &[veh_ref.lo, veh_ref.hi, 1]);
+                }
+                set_toast_bi("已关闭全部车门", "Shut all vehicle doors");
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::BreakVehiclePart(part) => {
@@ -1524,7 +1862,7 @@ fn execute_command(
                 invoke_void(eng, native::BREAK_VEHICLE_PART, &[veh_ref.lo, veh_ref.hi, part as u32 as u64]);
                 set_toast_bi(format!("已拆掉第 {part} 号部件"), format!("Detached vehicle part #{part}"));
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::SpinVehicle => {
@@ -1535,13 +1873,27 @@ fn execute_command(
                 set_entity_velocity(eng, veh_ref, Vec3::new(-fwd.y * 18.0, fwd.x * 18.0, 6.0));
                 set_toast_bi("载具侧翻旋转！", "Spin car!");
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::LoadModShop => load_mod_shop(eng, mem, veh, veh_ref),
+        Command::ForceRefreshVehicle => {
+            if let Some(v) = veh {
+                if force_refresh_vehicle_look(eng, mem, v) {
+                    set_toast_bi("已强制提交并刷新载具外观", "Forced vehicle look refresh");
+                } else {
+                    set_toast_level(2, "无法读取载具外观组件", "Vehicle look component unavailable");
+                }
+            } else {
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
+            }
+        }
         Command::AddVehicleRecipe(h) => {
-            if veh_ref.is_valid() {
+            if let Some(v) = veh
+                && veh_ref.is_valid()
+            {
                 invoke_void(eng, native::ADD_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(h)]);
+                force_refresh_vehicle_look(eng, mem, v);
                 if let Ok(mut s) = hub().snapshot.lock()
                     && let Some(opt) = s.mod_options.iter_mut().find(|o| o.hash == h)
                 {
@@ -1549,12 +1901,15 @@ fn execute_command(
                 }
                 set_toast_bi(format!("已安装改装项 0x{h:08X}"), format!("Fitted recipe 0x{h:08X}"));
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::RemoveVehicleRecipe(h) => {
-            if veh_ref.is_valid() {
+            if let Some(v) = veh
+                && veh_ref.is_valid()
+            {
                 invoke_void(eng, native::REMOVE_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(h)]);
+                force_refresh_vehicle_look(eng, mem, v);
                 if let Ok(mut s) = hub().snapshot.lock()
                     && let Some(opt) = s.mod_options.iter_mut().find(|o| o.hash == h)
                 {
@@ -1562,7 +1917,7 @@ fn execute_command(
                 }
                 set_toast_bi(format!("已拆除改装项 0x{h:08X}"), format!("Removed recipe 0x{h:08X}"));
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::MaxUpgradePerformance | Command::MaxUpgradeAll => {
@@ -1573,7 +1928,7 @@ fn execute_command(
                     load_mod_shop(eng, mem, veh, veh_ref);
                     opts = hub().snapshot.lock().map(|s| s.mod_options.clone()).unwrap_or_default();
                 }
-                let mut applied_hashes = Vec::new();
+                let mut hashes = VecDeque::new();
                 for o in &opts {
                     let lower = o.name.to_ascii_lowercase();
                     let is_perf = lower.contains("engine")
@@ -1582,23 +1937,25 @@ fn execute_command(
                         || lower.contains("trans")
                         || lower.contains("susp")
                         || lower.contains("armor")
+                        || lower.contains("armour")
                         || lower.contains("exhaust");
-                    if (!perf_only || is_perf) && applied_hashes.len() < 32 {
-                        invoke_void(eng, native::ADD_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(o.hash)]);
-                        applied_hashes.push(o.hash);
+                    if (!perf_only || is_perf) && hashes.len() < 32 {
+                        hashes.push_back(o.hash);
                     }
                 }
-                if let Ok(mut s) = hub().snapshot.lock() {
-                    for h in &applied_hashes {
-                        if let Some(opt) = s.mod_options.iter_mut().find(|o| o.hash == *h) {
-                            opt.fitted = true;
-                        }
-                    }
+                if hashes.is_empty() {
+                    set_toast_level(2, "未找到匹配的改装升级项", "No matching upgrade recipes found");
+                } else {
+                    let total = hashes.len();
+                    st.pending_mods = Some(PendingModQueue { hashes, total, done: 0, cooldown: 0 });
+                    set_toast_level(
+                        1,
+                        format!("开始有序安装 {total} 项改装升级..."),
+                        format!("Starting paced install of {total} upgrades..."),
+                    );
                 }
-                let n = applied_hashes.len();
-                set_toast_bi(format!("已应用 {n} 项载具改装升级"), format!("Applied {n} upgrades"));
             } else {
-                set_toast_bi("当前不在载具内", "Not in a vehicle");
+                set_toast_level(2, "当前不在载具内", "Not in a vehicle");
             }
         }
         Command::SetClockHour(hour) => {
@@ -1621,6 +1978,7 @@ fn execute_command(
             refresh_weathers(eng, mem);
             set_toast_bi("已刷新实时天气列表", "Refreshed weather list");
         }
+        Command::LoadLiveItems => load_live_items(eng, mem, true),
         Command::GiveItem { hash, count, label } => {
             let n = count.clamp(1, 50);
             let mut ok = 0u32;
@@ -1630,9 +1988,10 @@ fn execute_command(
                 }
             }
             if ok > 0 {
-                set_toast_bi(format!("已发放 {label} x{ok}"), format!("Gave {label} x{ok}"));
+                set_toast_bi(format!("已发放 {label} ×{ok}"), format!("Gave {label} x{ok}"));
             } else {
-                set_toast_bi(
+                set_toast_level(
+                    2,
                     format!("发放失败：{label}（该物品可能未注册或受剧情锁定）"),
                     format!("Give failed: {label} (unregistered or locked)"),
                 );
@@ -1657,7 +2016,7 @@ fn execute_command(
                     format!("钱包已补满：${before} -> ${after}（总资产 ${total}）"),
                     format!("Wallet filled: ${before} -> ${after} (Total ${total})"),
                 ),
-                Err((zh, en)) => set_toast_bi(zh, en),
+                Err((zh, en)) => set_toast_level(2, zh, en),
             }
         }
         Command::AddCash(delta) => {
@@ -1668,7 +2027,7 @@ fn execute_command(
                     format!("现金已增加：${before} -> ${after}（总资产 ${total}）"),
                     format!("Cash updated: ${before} -> ${after} (Total ${total})"),
                 ),
-                Err((zh, en)) => set_toast_bi(zh, en),
+                Err((zh, en)) => set_toast_level(2, zh, en),
             }
         }
         Command::SetCash(amount) => match set_hand_cash_exact(eng, mem, ped, amount) {
@@ -1676,7 +2035,7 @@ fn execute_command(
                 format!("现金已设为：${before} -> ${after}（总资产 ${total}）"),
                 format!("Cash set: ${before} -> ${after} (Total ${total})"),
             ),
-            Err((zh, en)) => set_toast_bi(zh, en),
+            Err((zh, en)) => set_toast_level(2, zh, en),
         },
         Command::SwapNearestPed => {
             if let Some(my_pos) = read_entity_pos(mem, ped)
@@ -1686,25 +2045,56 @@ fn execute_command(
                 if oref.is_valid() {
                     invoke_void(eng, native::CHANGE_PLAYER_PED, &[0, oref.lo, oref.hi, 0, 0, 0]);
                     invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[oref.lo, oref.hi]);
+                    if toggles.remove_old_ped {
+                        type DelEntFn = unsafe extern "C" fn(usize, u8);
+                        let del: DelEntFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_entity) };
+                        unsafe { del(ped, 0) };
+                    }
                     set_toast_bi("已接管最近行人角色", "Swapped to nearest ped");
                 }
             } else {
-                set_toast_bi("150 米内未找到可接管的行人", "No ped nearby to swap");
+                set_toast_level(2, "150 米内未找到可接管的行人", "No ped nearby to swap");
             }
         }
         Command::SwapModelHash { hash, label } => {
             invoke_void(eng, native::REQUEST_MODEL, &[hash]);
-            // Attempt immediate spawn via CREATE_PED if the model is already resident; otherwise queue async retries.
+            // If `always_spawn_new_ped` is OFF and not spawning NPC, try reusing a live matching ped first.
+            if !toggles.spawn_as_npc && !toggles.always_spawn_new_ped {
+                for other in collect_pool_entities(mem, eng.base + eng.offs.ped_pool, 256) {
+                    if other == ped {
+                        continue;
+                    }
+                    if let Some(arch) = mem.read::<usize>(other + 0x20)
+                        && arch >= 0x10000
+                        && mem.read::<u64>(arch + 0x18) == Some(hash)
+                    {
+                        let oref = make_script_ref(eng, other);
+                        if oref.is_valid() {
+                            invoke_void(eng, native::CHANGE_PLAYER_PED, &[0, oref.lo, oref.hi, 0, 0, 0]);
+                            invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[oref.lo, oref.hi]);
+                            if toggles.remove_old_ped {
+                                type DelEntFn = unsafe extern "C" fn(usize, u8);
+                                let del: DelEntFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_entity) };
+                                unsafe { del(ped, 0) };
+                            }
+                            set_toast_bi(format!("已接管附近模型：{label}"), format!("Swapped to nearby {label}"));
+                            return;
+                        }
+                    }
+                }
+            }
             st.pending_ped_spawn = Some(PendingPedSpawn {
                 hash,
                 label: label.clone(),
                 as_npc: toggles.spawn_as_npc,
+                remove_old: toggles.remove_old_ped,
+                old_ped: ped,
                 ticks_left: 180,
             });
             if toggles.spawn_as_npc {
-                set_toast_bi(format!("正在加载并刷出 NPC：{label}..."), format!("Streaming & spawning NPC: {label}..."));
+                set_toast_level(1, format!("正在加载并刷出 NPC：{label}..."), format!("Streaming & spawning NPC: {label}..."));
             } else {
-                set_toast_bi(format!("正在加载并切换模型：{label}..."), format!("Streaming & swapping model: {label}..."));
+                set_toast_level(1, format!("正在加载并切换模型：{label}..."), format!("Streaming & swapping model: {label}..."));
             }
             poll_pending_ped_spawn(eng, mem, st, ped);
         }
@@ -1719,12 +2109,14 @@ fn execute_command(
                     hash: my_hash,
                     label: "自己分身 / Clone".to_string(),
                     as_npc: true,
+                    remove_old: false,
+                    old_ped: 0,
                     ticks_left: 120,
                 });
-                set_toast_bi("正在刷出自己的分身...", "Spawning clone of player...");
+                set_toast_level(1, "正在刷出自己的分身...", "Spawning clone of player...");
                 poll_pending_ped_spawn(eng, mem, st, ped);
             } else {
-                set_toast_bi("无法读取当前角色模型哈希", "Could not read current player model hash");
+                set_toast_level(2, "无法读取当前角色模型哈希", "Could not read current player model hash");
             }
         }
         Command::StripMe => {
@@ -1733,9 +2125,11 @@ fn execute_command(
                 mem,
                 st,
                 ped,
+                ped,
                 false,
                 0,
                 None,
+                &[],
                 "脱光自己（仅保留身体/头/头发）".to_string(),
                 "Strip me (body/head/hair only)".to_string(),
             );
@@ -1749,14 +2143,82 @@ fn execute_command(
                     mem,
                     st,
                     other,
+                    other,
                     true,
                     0,
                     None,
+                    &[],
                     "脱光最近行人".to_string(),
                     "Strip nearest ped".to_string(),
                 );
             } else {
-                set_toast_bi("50 米内未找到其他行人", "No ped within 50m");
+                set_toast_level(2, "50 米内未找到其他行人", "No ped within 50m");
+            }
+        }
+        Command::CopyNearestOutfit => {
+            if let Some(my_pos) = read_entity_pos(mem, ped)
+                && let Some(other) = find_nearest_entity(mem, eng.base + eng.offs.ped_pool, my_pos, ped, 50.0)
+            {
+                start_appearance_job(
+                    eng,
+                    mem,
+                    st,
+                    other,
+                    ped,
+                    false,
+                    2,
+                    None,
+                    &[],
+                    "复制最近行人整套穿搭".to_string(),
+                    "Copy nearest ped's outfit".to_string(),
+                );
+            } else {
+                set_toast_level(2, "50 米内未找到其他行人", "No ped within 50m");
+            }
+        }
+        Command::SaveCurrentOutfit => {
+            if let Some(pieces) = read_wardrobe_pieces_vec(eng, mem, ped) {
+                let hashes: Vec<u32> = pieces.iter().filter(|p| !p.is_body && p.piece_hash != 0).map(|p| p.piece_hash).collect();
+                if hashes.is_empty() {
+                    set_toast_level(2, "当前身上没有可保存的服装单品", "No clothing pieces currently worn to save");
+                } else {
+                    let count = hashes.len();
+                    let slot_num = hub().snapshot.lock().map(|s| s.saved_outfits.len() + 1).unwrap_or(1);
+                    let outfit = SavedOutfit {
+                        name_zh: format!("已存套装 #{slot_num}（{count} 件）"),
+                        name_en: format!("Saved Outfit #{slot_num} ({count} pcs)"),
+                        piece_hashes: hashes,
+                    };
+                    if let Ok(mut s) = hub().snapshot.lock() {
+                        s.saved_outfits.push(outfit);
+                    }
+                    set_toast_bi(
+                        format!("已保存当前穿搭为套装 #{slot_num}（共 {count} 件）"),
+                        format!("Saved current outfit #{slot_num} ({count} pieces)"),
+                    );
+                }
+            } else {
+                set_toast_level(2, "无法读取当前角色穿搭组件", "Could not read current wardrobe pieces");
+            }
+        }
+        Command::ApplySavedOutfit(idx) => {
+            let outfit = hub().snapshot.lock().ok().and_then(|s| s.saved_outfits.get(idx).cloned());
+            if let Some(o) = outfit {
+                start_appearance_job(
+                    eng,
+                    mem,
+                    st,
+                    ped,
+                    ped,
+                    false,
+                    0,
+                    None,
+                    &o.piece_hashes,
+                    o.name_zh,
+                    o.name_en,
+                );
+            } else {
+                set_toast_level(2, "未找到对应已存套装", "Saved outfit not found");
             }
         }
         Command::ReadMyPieces => read_wardrobe_pieces(eng, mem, ped, false),
@@ -1766,12 +2228,12 @@ fn execute_command(
             {
                 read_wardrobe_pieces(eng, mem, other, true);
             } else {
-                set_toast_bi("100 米内未找到其他行人", "No ped nearby");
+                set_toast_level(2, "100 米内未找到其他行人", "No ped nearby");
             }
         }
         Command::RemoveWardrobeCategory { cat_hash, for_nearest, label } => {
             if cat_hash == 0 {
-                set_toast_bi("该部件没有有效类别哈希", "Invalid piece category hash");
+                set_toast_level(2, "该部件没有有效类别哈希", "Invalid piece category hash");
                 return;
             }
             let target = if for_nearest {
@@ -1786,15 +2248,33 @@ fn execute_command(
                     mem,
                     st,
                     tped,
+                    tped,
                     for_nearest,
                     2,
                     Some(cat_hash),
+                    &[],
                     format!("脱除单件：{label}"),
                     format!("Remove piece: {label}"),
                 );
             } else {
-                set_toast_bi("100 米内未找到目标行人", "Target ped no longer nearby");
+                set_toast_level(2, "100 米内未找到目标行人", "Target ped no longer nearby");
             }
+        }
+        Command::LoadClothingCatalog => load_clothing_catalog(eng, mem),
+        Command::EquipClothingPiece { piece_hash, label } => {
+            start_appearance_job(
+                eng,
+                mem,
+                st,
+                ped,
+                ped,
+                false,
+                2,
+                None,
+                &[piece_hash],
+                format!("穿戴单品：{label}"),
+                format!("Equip piece: {label}"),
+            );
         }
         Command::ExplodeAhead(dist) => {
             if let Some(pos) = read_entity_pos(mem, veh.unwrap_or(ped)) {
@@ -1810,7 +2290,7 @@ fn execute_command(
                         format!("Exploded {dist:.0}m ahead (type #{})", toggles.explosion_type),
                     );
                 } else {
-                    set_toast_bi("爆炸触发失败", "Explosion native failed");
+                    set_toast_level(2, "爆炸触发失败", "Explosion native failed");
                 }
             }
         }
@@ -1846,7 +2326,6 @@ fn execute_command(
                 if let Some(h) = read_entity_handle(mem, p_ent) {
                     let hc = unsafe { get_hc(h) };
                     if hc >= 0x10000 {
-                        // SAFETY: verified Xbox `set_ped_health (+0x1971180)(health_comp, 0.0, 0)`.
                         unsafe { set_hp(hc, 0.0, 0) };
                     }
                 }
@@ -1948,7 +2427,7 @@ fn execute_command(
                 set_entity_velocity(eng, r, Vec3::new(fwd.x * 45.0, fwd.y * 45.0, 14.0));
                 set_toast_bi("行人加农炮发射！", "Ped cannon!");
             } else {
-                set_toast_bi("60 米内未找到行人", "No ped within 60m");
+                set_toast_level(2, "60 米内未找到行人", "No ped within 60m");
             }
         }
     }
@@ -1970,7 +2449,7 @@ fn apply_toggles(
     veh_ref: ScriptRef,
     dt: f32,
 ) {
-    // God mode + auto-revive (cleanly turn OFF when disabled).
+    // God mode + auto-revive.
     if t.god_mode && ped_ref.is_valid() {
         invoke_void(eng, native::SET_PLAYER_INVINCIBLE, &[ped_ref.lo, ped_ref.hi, 1]);
         invoke_void(eng, native::SET_ENTITY_INVINCIBLE, &[ped_ref.lo, ped_ref.hi, 1]);
@@ -1996,7 +2475,7 @@ fn apply_toggles(
         st.last_god_mode = false;
     }
 
-    // Vehicle god mode (cleanly turn OFF when disabled).
+    // Vehicle god mode.
     if t.veh_god_mode && veh_ref.is_valid() {
         invoke_void(eng, native::SET_ENTITY_INVINCIBLE, &[veh_ref.lo, veh_ref.hi, 1]);
         st.last_veh_god_mode = true;
@@ -2050,7 +2529,7 @@ fn apply_toggles(
         invoke_void(eng, native::SET_CLOCK_TIME, &[t.freeze_hour.rem_euclid(24) as u64, 0, 0, 0]);
     }
 
-    // Ped & vehicle densities (including clean reset back to 1.0!).
+    // Ped & vehicle densities.
     if (t.ped_density - 1.0).abs() > 0.01 || (st.last_ped_density - t.ped_density).abs() > 0.01 {
         let s = f32_slot(t.ped_density);
         invoke_void(eng, native::SET_PED_DENSITY_1, &[s]);
@@ -2066,7 +2545,7 @@ fn apply_toggles(
         st.last_veh_density = t.veh_density;
     }
 
-    // No-Clip fly mode (camera-relative WASD/LeftStick + Space/R2 up + Ctrl/L2 down + Shift/L3 fast).
+    // No-Clip fly mode.
     let target = veh.unwrap_or(ped);
     let target_ref = if veh.is_some() { veh_ref } else { ped_ref };
     if t.no_clip {
@@ -2102,7 +2581,7 @@ fn apply_toggles(
                 if pad.left_y.abs() > 0.15 { my += pad.left_y; }
                 if pad.right_trigger > 0.15 { mz += pad.right_trigger; }
                 if pad.left_trigger > 0.15 { mz -= pad.left_trigger; }
-                if (pad.buttons & 0x1000) != 0 { fast = true; } // L3 fast boost
+                if (pad.buttons & 0x1000) != 0 { fast = true; }
             }
             let spd = t.no_clip_speed * if fast { 3.0 } else { 1.0 } * dt;
             if mx.abs() > 0.01 || my.abs() > 0.01 || mz.abs() > 0.01 {
@@ -2120,7 +2599,7 @@ fn apply_toggles(
         st.last_no_clip = false;
     }
 
-    // Super Jump (Space on keyboard or X/Square on pad while on foot).
+    // Super Jump.
     if t.super_jump && !t.no_clip && veh.is_none() && !is_menu_open() && ped_ref.is_valid() {
         let mut jump_now = false;
         #[cfg(windows)]
@@ -2143,7 +2622,7 @@ fn apply_toggles(
         st.last_jump_held = false;
     }
 
-    // Black Hole: pull nearby vehicles and peds toward a point 14m in front of the player.
+    // Black Hole.
     if t.black_hole
         && let Some(pos) = read_entity_pos(mem, target)
     {
@@ -2183,7 +2662,7 @@ fn apply_toggles(
         }
     }
 
-    // Meteor Shower: periodically trigger real fiery explosions at safe random rings (16-48m) around the player.
+    // Meteor Shower.
     if t.meteor_shower {
         if st.meteor_cooldown == 0 {
             st.meteor_cooldown = 28;

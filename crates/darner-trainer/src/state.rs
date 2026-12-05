@@ -64,6 +64,9 @@ pub struct Toggles {
     pub black_hole: bool,
     pub explosion_type: i32,
     pub spawn_as_npc: bool,
+    pub always_spawn_new_ped: bool,
+    pub remove_old_ped: bool,
+    pub boost_speed: f32,
 }
 
 impl Default for Toggles {
@@ -89,6 +92,9 @@ impl Default for Toggles {
             black_hole: false,
             explosion_type: 0,
             spawn_as_npc: false,
+            always_spawn_new_ped: true,
+            remove_old_ped: false,
+            boost_speed: 65.0,
         }
     }
 }
@@ -119,14 +125,19 @@ pub enum Command {
     FlipVehicle,
     SpeedBoost(f32),
     VehicleJump(f32),
+    SetEngineOn(bool),
     NextVehiclePreset,
     ApplyVehiclePreset(u32),
+    OpenVehicleDoor(i32),
+    CloseVehicleDoor(i32),
+    OpenAllDoors,
     ShutAllDoors,
     BreakVehiclePart(i32),
     SpinVehicle,
 
     // Mod Shop
     LoadModShop,
+    ForceRefreshVehicle,
     AddVehicleRecipe(u32),
     RemoveVehicleRecipe(u32),
     MaxUpgradePerformance,
@@ -139,6 +150,7 @@ pub enum Command {
     RefreshWeathers,
 
     // Weapons & Items
+    LoadLiveItems,
     GiveItem { hash: u32, count: u32, label: String },
 
     // Money
@@ -152,12 +164,17 @@ pub enum Command {
     SwapNearestPed,
     SpawnCloneOfMe,
 
-    // Wardrobe / Naked
+    // Wardrobe / Naked / Clothing / Outfits
     StripMe,
     StripNearestPed,
+    CopyNearestOutfit,
+    SaveCurrentOutfit,
+    ApplySavedOutfit(usize),
     ReadMyPieces,
     ReadNearestPieces,
     RemoveWardrobeCategory { cat_hash: u32, for_nearest: bool, label: String },
+    LoadClothingCatalog,
+    EquipClothingPiece { piece_hash: u32, label: String },
 
     // Fun
     ExplodeAhead(f32),
@@ -186,6 +203,26 @@ pub struct WardrobePiece {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClothingCatalogItem {
+    pub piece_hash: u32,
+    pub category_hash: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedOutfit {
+    pub name_zh: String,
+    pub name_en: String,
+    pub piece_hashes: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveItemEntry {
+    pub hash: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct WeatherItem {
     pub hash: u32,
     pub name: String,
@@ -211,13 +248,19 @@ pub struct Snapshot {
     pub mod_options: Vec<ModOption>,
     pub mod_status_zh: String,
     pub mod_status_en: String,
+    pub mod_upgrade_progress: Option<(usize, usize)>,
     pub wardrobe_pieces: Vec<WardrobePiece>,
     pub wardrobe_target_zh: String,
     pub wardrobe_target_en: String,
     pub wardrobe_target_is_nearest: bool,
     pub wardrobe_busy: bool,
+    pub clothing_catalog: Vec<ClothingCatalogItem>,
+    pub saved_outfits: Vec<SavedOutfit>,
+    pub live_items: Vec<LiveItemEntry>,
     pub toast_zh: String,
     pub toast_en: String,
+    /// 0 = success/mint, 1 = working/amber, 2 = error/coral
+    pub toast_level: u8,
     pub toast_seq: u64,
 }
 
@@ -286,9 +329,14 @@ pub fn set_toast(msg: impl Into<String>) {
 }
 
 pub fn set_toast_bi(zh: impl Into<String>, en: impl Into<String>) {
+    set_toast_level(0, zh, en);
+}
+
+pub fn set_toast_level(level: u8, zh: impl Into<String>, en: impl Into<String>) {
     if let Ok(mut s) = hub().snapshot.lock() {
         s.toast_zh = zh.into();
         s.toast_en = en.into();
+        s.toast_level = level;
         s.toast_seq = s.toast_seq.wrapping_add(1);
     }
 }

@@ -383,6 +383,69 @@ impl Canvas {
         }
     }
 
+    /// Vertical gradient fill from `top` to `bottom` across `[x0, x1) × [y0, y1)`.
+    pub(super) fn fill_rect_vgrad(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, top: Rgb, bottom: Rgb) {
+        let (x0, x1) = (x0.min(self.width), x1.min(self.width));
+        let (y0, y1) = (y0.min(self.height), y1.min(self.height));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let span = (y1 - y0).saturating_sub(1).max(1) as f32;
+        let w = self.width as usize;
+        let buf = self.pixels_mut();
+        for y in y0..y1 {
+            let t = (y - y0) as f32 / span;
+            let (r, g, b) = mix(top, bottom, t);
+            let px = [b, g, r, 0xFF];
+            let row = y as usize * w * 4;
+            for chunk in buf[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px);
+            }
+        }
+    }
+
+    /// A smooth 3-stop horizontal sheen blended over `[x0, x1) × [y0, y1)` with soft side taper.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn aurora_strip(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), left: Rgb, mid: Rgb, right: Rgb, alpha: f32) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let span = (x1 - x0).max(1.0);
+        let buf = self.pixels_mut();
+        for py in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
+            let cy = (((py + 1) as f32).min(y1) - (py as f32).max(y0)).clamp(0.0, 1.0);
+            for px in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+                let cx = (((px + 1) as f32).min(x1) - (px as f32).max(x0)).clamp(0.0, 1.0);
+                let t = ((px as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+                // Smooth fade at both ends so the aurora line tapers naturally into the glass rim.
+                let edge = ((t * 7.0).min(1.0) * ((1.0 - t) * 7.0).min(1.0)).powf(0.65);
+                let col = if t < 0.5 { mix(left, mid, t * 2.0) } else { mix(mid, right, (t - 0.5) * 2.0) };
+                let at = (py * w + px) as usize * 4;
+                over(&mut buf[at..at + 4], col, alpha * edge * cx * cy);
+            }
+        }
+    }
+
+    /// Anti-aliased filled circle at `(cx, cy)` with radius `r`.
+    pub(super) fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, colour: Rgb, alpha: f32) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let x0 = ((cx - r - 1.0).floor() as i32).max(0);
+        let x1 = ((cx + r + 1.0).ceil() as i32).min(w);
+        let y0 = ((cy - r - 1.0).floor() as i32).max(0);
+        let y1 = ((cy + r + 1.0).ceil() as i32).min(h);
+        let buf = self.pixels_mut();
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let at = (py * w + px) as usize * 4;
+                    over(&mut buf[at..at + 4], colour, cov * alpha);
+                }
+            }
+        }
+    }
+
     /// How wide and how high `text` is in `face`, in pixels.
     pub(super) fn text_size(&mut self, text: &str, face: Face) -> (i32, i32) {
         let utf16: Vec<u16> = if text.is_empty() { "Hg".encode_utf16().collect() } else { text.encode_utf16().collect() };
@@ -580,6 +643,74 @@ impl Canvas {
             for (s, d) in from.chunks_exact(4).zip(to.chunks_exact_mut(4)) {
                 let rgb = (s[2], s[1], s[0]);
                 d.copy_from_slice(&[rgb.0, rgb.1, rgb.2, if rgb == clear { 0 } else { 0xFF }]);
+            }
+        }
+        Some(out)
+    }
+
+    /// Packs the canvas as RGBA8 with true per-pixel anti-aliased rounded glass
+    /// silhouette (card bounded by `inset` from each edge, corner radius `radius`)
+    /// and a soft ambient drop shadow outside the card. Brighter interior strokes
+    /// (text, luminous badges, active pills) ramp smoothly toward full opacity so
+    /// typography remains razor-legible over both daylight sky and neon night scenes.
+    pub(super) fn pack_glass_rgba(&self, pitch: usize, inset: f32, radius: f32, bg_alpha: u8, shadow_spread: f32) -> Option<Vec<u8>> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if pitch < w * 4 {
+            return None;
+        }
+        let (x0, y0) = (inset, inset);
+        let (x1, y1) = (self.width as f32 - inset, self.height as f32 - inset);
+        let r = radius.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (hx, hy) = ((x1 - x0) / 2.0 - r, (y1 - y0) / 2.0 - r);
+        let spread = shadow_spread.max(1.0);
+        let bg_a = f32::from(bg_alpha);
+
+        let src = self.pixels();
+        let mut out = vec![0u8; pitch * h];
+        for y in 0..h {
+            let fy = y as f32 + 0.5;
+            let from = &src[y * w * 4..(y + 1) * w * 4];
+            let to = &mut out[y * pitch..y * pitch + w * 4];
+            for x in 0..w {
+                let fx = x as f32 + 0.5;
+                let s = &from[x * 4..x * 4 + 4];
+                let (b, g, r_ch) = (s[0], s[1], s[2]);
+
+                // Card SDF (negative inside, positive outside).
+                let qx = (fx - cx).abs() - hx;
+                let qy = (fy - cy).abs() - hy;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                let card_cov = (0.5 - outside).clamp(0.0, 1.0);
+
+                // Subtle downward-shifted soft ambient drop shadow outside the glass card.
+                let sy = fy - 2.0;
+                let sqx = (fx - cx).abs() - hx;
+                let sqy = (sy - cy).abs() - hy;
+                let s_out = (sqx.max(0.0).powi(2) + sqy.max(0.0).powi(2)).sqrt() + sqx.max(sqy).min(0.0) - r;
+                let shadow_a = if s_out < spread {
+                    let t = (1.0 - (s_out.max(0.0) / spread)).clamp(0.0, 1.0);
+                    t * t * 0.44 * 255.0
+                } else {
+                    0.0
+                };
+
+                let dst = &mut to[x * 4..x * 4 + 4];
+                if card_cov >= 0.999 {
+                    // Boost opacity gently for luminous glyphs/accents so text never washes out.
+                    let luma = (u16::from(r_ch) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8;
+                    let boost = ((f32::from(luma) - 34.0) / 110.0).clamp(0.0, 1.0);
+                    let a = (bg_a + (254.0 - bg_a) * boost).round() as u8;
+                    dst.copy_from_slice(&[r_ch, g, b, a]);
+                } else if card_cov <= 0.001 {
+                    let a = shadow_a.round().clamp(0.0, 255.0) as u8;
+                    dst.copy_from_slice(&[2, 5, 11, a]);
+                } else {
+                    // Smooth anti-aliased edge transition between card glass rim and outer shadow.
+                    let a = (bg_a * card_cov + shadow_a * (1.0 - card_cov)).round().clamp(0.0, 255.0) as u8;
+                    let mix_c = |c: u8, sh: u8| (f32::from(c) * card_cov + f32::from(sh) * (1.0 - card_cov)).round() as u8;
+                    dst.copy_from_slice(&[mix_c(r_ch, 2), mix_c(g, 5), mix_c(b, 11), a]);
+                }
             }
         }
         Some(out)

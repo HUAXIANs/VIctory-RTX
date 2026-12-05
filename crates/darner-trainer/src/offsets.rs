@@ -41,14 +41,17 @@ pub struct BuildOffsets {
     pub heal_ped: usize,
     pub heal_ped_aux: usize,
 
-    // Ped appearance / wardrobe pipeline.
+    // Ped appearance / wardrobe pipeline & clothing database.
     pub appearance_new_req: usize,
     pub appearance_lookup_slot: usize,
     pub appearance_capture_ped: usize,
     pub appearance_remove_cat: usize,
+    pub appearance_add_piece: usize,
     pub appearance_build: usize,
     pub appearance_apply: usize,
     pub appearance_release: usize,
+    pub clothing_db: usize,
+    pub cloth_lookup: usize,
 
     // Built-in cheat & vehicle helpers.
     pub cheat_heal_repair: usize,
@@ -56,6 +59,8 @@ pub struct BuildOffsets {
     pub cheat_spawn_vehicle: usize,
     pub cheat_last_veh_handle: usize,
     pub fix_vehicle: usize,
+    pub get_veh_door_comp: usize,
+    pub set_veh_door_angle: usize,
     pub delete_entity: usize,
 
     // Wanted & PlayerInfo helpers.
@@ -140,15 +145,20 @@ pub const XBOX_SERIES_MASTER: BuildOffsets = BuildOffsets {
     appearance_lookup_slot: 0x277_2490,
     appearance_capture_ped: 0x1ad_8e10,
     appearance_remove_cat: 0x1ad_8ab0,
+    appearance_add_piece: 0x277_5560,
     appearance_build: 0x279_93d0,
     appearance_apply: 0x277_82f0,
     appearance_release: 0x277_24c0,
+    clothing_db: 0xab5_66c0,
+    cloth_lookup: 0x6_5fb0,
 
     cheat_heal_repair: 0x301_19e0,
     cheat_wanted_up: 0x301_1bc0,
     cheat_spawn_vehicle: 0x301_1d30,
     cheat_last_veh_handle: 0x6a9_3230,
     fix_vehicle: 0x1d1_b1c0,
+    get_veh_door_comp: 0x4f1_bf10,
+    set_veh_door_angle: 0x1ab_a480,
     delete_entity: 0x9e_a7e0,
 
     get_player_info: 0x20a_0320,
@@ -228,6 +238,7 @@ pub mod native {
     pub const HAS_VEHICLE_RECIPE: u64 = 0x2a3e_f9b7_c56c_783a;
     pub const BREAK_VEHICLE_PART: u64 = 0xe96d_f8fd_94b9_3678;
     pub const SET_VEHICLE_DOOR_SHUT: u64 = 0xa4ee_0da5_5b00_329b;
+    pub const SET_VEHICLE_ENGINE_ON: u64 = 0x3465_d187_49b3_05eb;
 
     pub const GET_ENTITY_COORDS: u64 = 0x6c66_0bb2_5792_a0f9;
     pub const SET_ENTITY_COORDS: u64 = 0x0121_bbe1_6337_ceb2;
