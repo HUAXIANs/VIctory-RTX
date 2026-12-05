@@ -2703,6 +2703,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     lift_thread();
+    // What is unmapped leaves the ray tracing's tables once, at the end, not
+    // once a page: in a load the title's streaming thread spent a third of
+    // its time walking them (xperf, RTX 4080, 4 Dec 2026), as `map_aliases`.
+    darner_gpu::title_memory_freed_gathered(|| scatter_pages(addresses, n, pages))
+}
+
+/// [`XMemMapPhysicalPagesScatter`], within `darner_gpu::title_memory_freed_gathered`.
+fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)

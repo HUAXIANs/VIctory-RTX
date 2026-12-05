@@ -1243,103 +1243,43 @@ fn bury_pool() -> Option<&'static BuryPool> {
 }
 
 /// Producers sample the submission number before locking a shard, so arrival
-/// order can differ from submission order. Keep the prefix drain for ordered
-/// queues, and only scan the whole queue when an inversion has been observed.
+/// order can differ from submission order. Entries are kept by that number,
+/// so a drain visits only the ones it releases, however they arrived.
+///
+/// It was one queue in arrival order, walked whole, under the shard's lock,
+/// while any number in it was behind the one before it. Objects wait 64
+/// submissions, so the queues are long: in a CPU trace the thread that
+/// buries spent two thirds of its samples there, and timelines showed the
+/// thread that lands flights waiting for a shard's lock behind it.
 struct RetirementQueue<T> {
-    entries: std::collections::VecDeque<(u64, T)>,
-    ordered: bool,
+    waiting: std::collections::BTreeMap<u64, Vec<T>>,
 }
 
 impl<T> RetirementQueue<T> {
     const fn new() -> Self {
-        Self { entries: std::collections::VecDeque::new(), ordered: true }
+        Self { waiting: std::collections::BTreeMap::new() }
     }
 
-    fn push_back(&mut self, entry: (u64, T)) {
-        if self.entries.back().is_some_and(|(at, _)| *at > entry.0) {
-            self.ordered = false;
-        }
-        self.entries.push_back(entry);
+    fn push_back(&mut self, (at, object): (u64, T)) {
+        self.waiting.entry(at).or_default().push(object);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.waiting.values().map(Vec::len).sum()
     }
 
-    /// Move eligible entries to `done` without dropping their objects here.
-    /// Keep arrival order in both groups. Once the remaining queue is ordered
-    /// again, the next drain can use the prefix fast path.
+    /// Move eligible entries to `done` without dropping their objects here:
+    /// by submission number, and in arrival order within one.
     fn select_ready(&mut self, finished: u64, done: &mut Vec<(u64, T)>) {
-        if self.ordered {
-            let n = self.entries.iter().take_while(|(at, _)| *at <= finished).count();
-            if n > 0 {
-                done.extend(self.entries.drain(..n));
+        while let Some(first) = self.waiting.first_entry() {
+            if *first.key() > finished {
+                break;
             }
-            return;
-        }
-        self.ordered = true;
-        let mut last_kept = None;
-        // Only visit the original entries, not the ones rotated to the back.
-        for _ in 0..self.entries.len() {
-            let Some(entry) = self.entries.pop_front() else { break };
-            if entry.0 <= finished {
-                done.push(entry);
-            } else {
-                if last_kept.is_some_and(|at| at > entry.0) {
-                    self.ordered = false;
-                }
-                last_kept = Some(entry.0);
-                self.entries.push_back(entry);
-            }
+            let (at, objects) = first.remove_entry();
+            done.extend(objects.into_iter().map(|object| (at, object)));
         }
     }
-}
-
-/// A sample of entries left after selection, not a count of
-/// distinct resources or bytes. A later submission at a shard's head can
-/// hide ready entries behind it: threads can share a shard, and sample the
-/// retirement number before taking its lock. Observe without changing when
-/// anything is released. Each shard is observed under its own lock.
-#[derive(Default, Debug, PartialEq, Eq)]
-struct RetirementBacklog {
-    pending: usize,
-    blocked: usize,
-    blocked_shards: usize,
-    oldest_overdue: u64,
-    max_head_wait: u64,
-}
-
-impl RetirementBacklog {
-    fn observe<T>(&mut self, retired: &std::collections::VecDeque<(u64, T)>, finished: u64) {
-        self.pending += retired.len();
-        let Some((head, _)) = retired.front() else { return };
-        let head = *head;
-        if head <= finished {
-            return;
-        }
-        let mut blocked = 0;
-        for (at, _) in retired.iter().skip(1) {
-            if *at <= finished {
-                blocked += 1;
-                self.oldest_overdue = self.oldest_overdue.max(finished - *at);
-            }
-        }
-        if blocked > 0 {
-            self.blocked += blocked;
-            self.blocked_shards += 1;
-            self.max_head_wait = self.max_head_wait.max(head - finished);
-        }
-    }
-}
-
-/// DARNER_RETIRE_ORDER_DIAG=1: sample the first and every 1024th bury call
-/// thereafter. No extra traversal when off; samples are not simultaneous
-/// across shards and the same entry may appear in more than one sample.
-fn sample_retirement_order() -> bool {
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    crate::asked_for!("DARNER_RETIRE_ORDER_DIAG")
-        && (CALLS.fetch_add(1, Ordering::Relaxed) & 1023) == 0
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]).
@@ -1354,7 +1294,6 @@ fn bury_shards(shards: &[Mutex<RetirementQueue<Retired>>], finished: u64) {
     let timing = relay_timing().then(Instant::now);
     let mut done: Vec<(u64, Retired)> = Vec::new();
     let mut lock_time = timing.map(|_| Duration::ZERO);
-    let mut backlog = sample_retirement_order().then(RetirementBacklog::default);
     for shard in shards {
         let asked = timing.map(|_| Instant::now());
         let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -1362,21 +1301,6 @@ fn bury_shards(shards: &[Mutex<RetirementQueue<Retired>>], finished: u64) {
             *total += asked.elapsed();
         }
         retired.select_ready(finished, &mut done);
-        if let Some(backlog) = backlog.as_mut() {
-            backlog.observe(&retired.entries, finished);
-        }
-    }
-    if let Some(backlog) = backlog {
-        tracing::info!(
-            finished,
-            selected = done.len(),
-            pending = backlog.pending,
-            blocked = backlog.blocked,
-            blocked_shards = backlog.blocked_shards,
-            oldest_overdue = backlog.oldest_overdue,
-            max_head_wait = backlog.max_head_wait,
-            "retirement order sample"
-        );
     }
     if done.is_empty() && timing.is_none() {
         return;
@@ -1414,8 +1338,7 @@ fn bury_shards(shards: &[Mutex<RetirementQueue<Retired>>], finished: u64) {
 
 #[cfg(test)]
 mod bury_tests {
-    use super::{RETIRED, Retired, RetirementBacklog, RetirementQueue, bury, bury_lag, bury_shards};
-    use std::collections::VecDeque;
+    use super::{RETIRED, Retired, RetirementQueue, bury, bury_lag, bury_shards};
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1424,48 +1347,6 @@ mod bury_tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
-    }
-
-    #[test]
-    fn retirement_order_counts_ready_entries_hidden_behind_the_head() {
-        let retired = VecDeque::from([(120, ()), (100, ()), (105, ()), (109, ())]);
-        let mut backlog = RetirementBacklog::default();
-        backlog.observe(&retired, 110);
-        assert_eq!(backlog, RetirementBacklog {
-            pending: 4, blocked: 3, blocked_shards: 1, oldest_overdue: 10, max_head_wait: 10,
-        });
-        assert_eq!(retired.len(), 4);
-    }
-
-    #[test]
-    fn retirement_order_does_not_count_future_entries_or_empty_shards() {
-        let mut backlog = RetirementBacklog::default();
-        backlog.observe(&VecDeque::<(u64, ())>::new(), 110);
-        backlog.observe(&VecDeque::from([(111, ()), (120, ()), (115, ())]), 110);
-        assert_eq!(backlog, RetirementBacklog { pending: 3, ..Default::default() });
-    }
-
-    #[test]
-    fn retirement_order_counts_the_boundary_after_prefix_drain() {
-        let mut retired = VecDeque::from([(100, ()), (110, ()), (120, ()), (110, ())]);
-        let n = retired.iter().take_while(|(at, _)| *at <= 110).count();
-        drop(retired.drain(..n));
-        let mut backlog = RetirementBacklog::default();
-        backlog.observe(&retired, 110);
-        assert_eq!(backlog, RetirementBacklog {
-            pending: 2, blocked: 1, blocked_shards: 1, oldest_overdue: 0, max_head_wait: 10,
-        });
-    }
-
-    #[test]
-    fn retirement_order_aggregates_shards_without_resetting_maxima() {
-        let mut backlog = RetirementBacklog::default();
-        backlog.observe(&VecDeque::from([(140, ()), (90, ()), (110, ())]), 110);
-        backlog.observe(&VecDeque::from([(115, ()), (109, ())]), 110);
-        backlog.observe(&VecDeque::from([(112, ())]), 110);
-        assert_eq!(backlog, RetirementBacklog {
-            pending: 6, blocked: 3, blocked_shards: 2, oldest_overdue: 20, max_head_wait: 30,
-        });
     }
 
     #[test]
@@ -1484,8 +1365,9 @@ mod bury_tests {
         let remaining: Vec<u64> = shards[0]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries.iter()
-            .map(|(at, _)| *at)
+            .waiting
+            .keys()
+            .copied()
             .collect();
         bury_shards(&shards, last);
         assert_eq!(remaining, vec![120], "only the future entry should remain queued");
@@ -1493,46 +1375,25 @@ mod bury_tests {
     }
 
     #[test]
-    fn retirement_queue_ordered_prefix_and_equal_threshold() {
+    fn retirement_queue_releases_up_to_the_threshold_by_number_then_arrival() {
         let mut retired = RetirementQueue::new();
         let mut done = Vec::new();
         retired.select_ready(0, &mut done);
-        for entry in [(100, 'a'), (110, 'b'), (110, 'c'), (120, 'd')] {
-            retired.push_back(entry);
-        }
-        assert!(retired.ordered);
-        retired.select_ready(99, &mut done);
-        assert!(done.is_empty());
-        retired.select_ready(110, &mut done);
-        assert_eq!(done, vec![(100, 'a'), (110, 'b'), (110, 'c')]);
-        assert_eq!(retired.entries, VecDeque::from([(120, 'd')]));
-        assert!(retired.ordered);
-    }
-
-    #[test]
-    fn retirement_queue_preserves_order_and_recovers_fast_path() {
-        let mut retired = RetirementQueue::new();
         for entry in [(120, 'a'), (100, 'b'), (140, 'c'), (110, 'd'), (130, 'e'), (110, 'f')] {
             retired.push_back(entry);
         }
-        let mut done = Vec::new();
-        assert!(!retired.ordered);
         retired.select_ready(99, &mut done);
         assert!(done.is_empty());
-        assert!(!retired.ordered);
         retired.select_ready(110, &mut done);
         assert_eq!(done, vec![(100, 'b'), (110, 'd'), (110, 'f')]);
-        assert_eq!(retired.entries, VecDeque::from([(120, 'a'), (140, 'c'), (130, 'e')]));
-        assert!(!retired.ordered);
-        retired.select_ready(130, &mut done);
-        assert_eq!(done, vec![(100, 'b'), (110, 'd'), (110, 'f'), (120, 'a'), (130, 'e')]);
-        assert!(retired.ordered);
-        retired.push_back((139, 'g'));
-        assert!(!retired.ordered);
+        assert_eq!(retired.len(), 3);
+        // A number behind ones already waiting is released as soon as it may be.
+        retired.push_back((111, 'g'));
+        retired.select_ready(120, &mut done);
+        assert_eq!(&done[3..], &[(111, 'g'), (120, 'a')]);
         retired.select_ready(140, &mut done);
-        assert_eq!(&done[5..], &[(140, 'c'), (139, 'g')]);
-        assert!(retired.entries.is_empty());
-        assert!(retired.ordered);
+        assert_eq!(&done[5..], &[(130, 'e'), (140, 'c')]);
+        assert_eq!(retired.len(), 0);
     }
 
     #[test]
@@ -1567,14 +1428,15 @@ mod bury_tests {
                 retired.push_back((at, i));
                 expected.push((at, i));
             }
+            // Stable: arrival order is kept within a number.
+            expected.sort_by_key(|&(at, _)| at);
             for finished in 0..4 {
                 let (ready, waiting): (Vec<_>, Vec<_>) = expected.into_iter()
                     .partition(|(at, _)| *at <= finished);
                 let mut done = Vec::new();
                 retired.select_ready(finished, &mut done);
                 assert_eq!(done, ready);
-                assert!(retired.entries.iter().eq(waiting.iter()));
-                assert_eq!(retired.ordered, waiting.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+                assert_eq!(retired.len(), waiting.len());
                 expected = waiting;
             }
         }
