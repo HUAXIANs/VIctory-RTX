@@ -2735,11 +2735,11 @@ fn dlss_planes_order_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_DLSS_PLANES_ORDER").is_none_or(|v| v != "0"))
 }
 
-/// Whether DLSS temporal history should reset on this frame (explicit reset,
-/// render/output mode change, or a discontinuity of >2 frames such as a menu
-/// or loading gap; ported from MiniVI `158fba11`).
-fn should_reset_dlss(camera_reset: bool, changed: bool, last_eval_frame: Option<u64>, cur_frame: u64) -> bool {
-    camera_reset || changed || last_eval_frame.is_some_and(|prev| cur_frame.saturating_sub(prev) > 2)
+/// Whether DLSS temporal history should reset on this frame: only on an
+/// explicit camera cut/reset from the title or a render/output mode change
+/// (never on a transient frame-counter gap during open-world streaming).
+fn should_reset_dlss(camera_reset: bool, changed: bool, _last_eval_frame: Option<u64>, _cur_frame: u64) -> bool {
+    camera_reset || changed
 }
 
 fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64, selected: Option<u32>) -> Result<Recorded, String> {
@@ -4729,11 +4729,11 @@ mod framegen_tests {
     }
 
     #[test]
-    fn should_reset_dlss_detects_cuts_and_menu_gaps_and_orders_planes() {
+    fn should_reset_dlss_detects_cuts_and_orders_planes() {
         assert!(!should_reset_dlss(false, false, None, 0));
         assert!(!should_reset_dlss(false, false, Some(10), 11));
         assert!(!should_reset_dlss(false, false, Some(10), 12));
-        assert!(should_reset_dlss(false, false, Some(10), 13));
+        assert!(!should_reset_dlss(false, false, Some(10), 13));
         assert!(should_reset_dlss(true, false, Some(10), 11));
         assert!(should_reset_dlss(false, true, Some(10), 11));
 

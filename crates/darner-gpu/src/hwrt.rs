@@ -1043,6 +1043,20 @@ const LEASE_MIN: u64 = 64 << 10;
 /// piece given back is let go.
 const LEASE_SPARE: u64 = 256 << 20;
 
+/// Effective spare cap for [`LeasePool`] (`DARNER_HW_RT_LEASE_SPARE_MB`,
+/// clamped to 32..=256 MiB; default [`LEASE_SPARE`] = 256 MiB). Lets 12 GB
+/// cards reclaim ~160–190 MiB of idle RT scratch/instance VRAM without
+/// changing visuals or stalling builds.
+fn lease_spare_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("DARNER_HW_RT_LEASE_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(LEASE_SPARE, |mb| mb.clamp(32, 256) << 20)
+    })
+}
+
 /// Pieces of card memory for the structure builds' scratch, instances and
 /// sanitised copies, by size (powers of two from [`LEASE_MIN`]). A piece
 /// taken is the taker's alone until it is given back, which happens when the
@@ -1076,7 +1090,8 @@ impl<T> LeasePool<T> {
     /// `piece` (of size `bucket`) given back; returned when the spare
     /// pieces are at their most, to be let go.
     fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
-        if self.free_bytes + bucket > LEASE_SPARE {
+        let cap = if cfg!(test) { LEASE_SPARE } else { lease_spare_limit() };
+        if self.free_bytes + bucket > cap {
             return Some(piece);
         }
         self.free_bytes += bucket;
@@ -2785,9 +2800,9 @@ fn release_empty_blas_heaps(class: usize) {
         BLAS_HEAP_STATS[2].fetch_sub(count, Ordering::Relaxed);
         BLAS_HEAP_STATS[5].fetch_add(count, Ordering::Relaxed);
         BLAS_HEAP_STATS[6].fetch_sub(bytes, Ordering::Relaxed);
-        // Drop outside `blas_heaps()` so `ID3D12Heap::Release` does not stall
-        // other threads placing BLAS buffers.
-        drop(released);
+        // Release off-thread outside `blas_heaps()` so `ID3D12Heap::Release`
+        // never stalls BLAS placement or driving frames.
+        crate::host::uav_pool::release_aside(released);
     }
 }
 

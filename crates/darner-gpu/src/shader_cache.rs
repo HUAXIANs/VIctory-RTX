@@ -392,6 +392,7 @@ fn variant_key(
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
+    let floor = cull_floor(container);
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -401,8 +402,20 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
+        // The title's batch culling programs: guard stores through their
+        // whole-heap raw view against stray writes near the heap's start.
+        let floored = || match floor {
+            None => run(),
+            Some(mb) => {
+                let (out, stores) = emit::with_store_floor(CULL_VIEW, mb << 20, run);
+                if out.is_ok() {
+                    floor_translated(&hash[..16], mb, stores);
+                }
+                out
+            }
+        };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = if masked { emit::with_pixel_mask(floored) } else { floored() };
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -418,7 +431,14 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let mut key = variant_key(build(), link.as_ref(), masked);
+    if let Some(mb) = floor {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"cull-floor");
+        hasher.update(&mb.to_le_bytes());
+        key = *hasher.finalize().as_bytes();
+    }
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -438,6 +458,70 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// The title's batch culling programs, by the first 16 hex digits of their
+/// containers' BLAKE3: `CS_Prop_BatchCull`, `CS_Tree_BatchCull`,
+/// `CS_Tree_BatchCull_ImposterOnly`, and `CS_Prop_BatchNoCull`.
+/// Each dispatches with a raw UAV covering the title's whole graphics heap;
+/// stray interlocked adds near the start of that heap corrupt descriptor
+/// records and frame-allocator list nodes, causing mid-drive crashes.
+const CULLS: [&str; 4] = ["17af15c4015cb4b6", "55679a0547649d0b", "89d08e561897d4e5", "fdd56d97a806bcca"];
+
+/// Bindless table byte offset where the culling programs load their whole-heap
+/// raw UAV descriptor (`host/card_steps.rs` names the same byte).
+const CULL_VIEW: u32 = 5920;
+
+/// `DARNER_CULL_FLOOR_MB` (16 by default; `0`: off): in [`CULLS`], skip any
+/// raw store or atomic through the whole-heap view whose byte offset lies
+/// below this many MiB. (Ported from SandBar `09909814` / ReVIctory `c8e29fa7`.)
+fn cull_floor_mb() -> u32 {
+    static MB: OnceLock<u32> = OnceLock::new();
+    *MB.get_or_init(|| parse_cull_floor(std::env::var("DARNER_CULL_FLOOR_MB").ok().as_deref()))
+}
+
+/// Parses `DARNER_CULL_FLOOR_MB`: unset or invalid defaults to 16, capped at
+/// 2047 so the floor in bytes fits in an unsigned 31-bit integer.
+fn parse_cull_floor(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(16).min(2047)
+}
+
+/// The floor in MiB `container` is translated with: one of [`CULLS`] while
+/// [`cull_floor_mb`] is non-zero. Logged once per program.
+fn cull_floor(container: &[u8]) -> Option<u32> {
+    let mb = cull_floor_mb();
+    if mb == 0 {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    if !CULLS.contains(&hash) {
+        return None;
+    }
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(
+            shader = hash,
+            mb,
+            "DARNER_CULL_FLOOR_MB: this culling program's stores through its whole-heap raw view are skipped below that many MiB (=0: off)"
+        );
+    }
+    Some(mb)
+}
+
+/// Logs how many stores in a batch culling shader received the floor guard.
+fn floor_translated(hash: &str, mb: u32, stores: u32) {
+    if stores == 0 {
+        tracing::warn!(
+            shader = hash,
+            mb,
+            "DARNER_CULL_FLOOR_MB: no store of this culling program matched the whole-heap view at table byte 5920"
+        );
+    } else {
+        tracing::info!(shader = hash, mb, stores, "DARNER_CULL_FLOOR_MB: culling program translated with floor guard");
+    }
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -748,6 +832,15 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cull_floor_reads_mib_with_16_by_default() {
+        assert_eq!(parse_cull_floor(None), 16);
+        assert_eq!(parse_cull_floor(Some("junk")), 16);
+        assert_eq!(parse_cull_floor(Some("0")), 0);
+        assert_eq!(parse_cull_floor(Some(" 4 ")), 4);
+        assert_eq!(parse_cull_floor(Some("99999")), 2047);
+    }
 
     fn shader() -> HostShader {
         HostShader {
