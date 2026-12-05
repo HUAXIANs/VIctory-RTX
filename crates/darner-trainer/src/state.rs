@@ -63,6 +63,7 @@ pub struct Toggles {
     pub meteor_shower: bool,
     pub black_hole: bool,
     pub explosion_type: i32,
+    pub spawn_as_npc: bool,
 }
 
 impl Default for Toggles {
@@ -87,6 +88,7 @@ impl Default for Toggles {
             meteor_shower: false,
             black_hole: false,
             explosion_type: 0,
+            spawn_as_npc: false,
         }
     }
 }
@@ -96,6 +98,7 @@ impl Default for Toggles {
 pub enum Command {
     // Player
     HealAndRepair,
+    RefillStamina,
     PoliceOff,
     SetWanted(i32),
     WantedUp,
@@ -140,21 +143,28 @@ pub enum Command {
 
     // Money
     RefreshCash,
-    AddCash(u32),
+    FillWallet,
+    AddCash(i64),
+    SetCash(i64),
 
     // Model Swap
     SwapModelHash { hash: u64, label: String },
     SwapNearestPed,
+    SpawnCloneOfMe,
 
-    // Wardrobe
+    // Wardrobe / Naked
+    StripMe,
+    StripNearestPed,
     ReadMyPieces,
     ReadNearestPieces,
+    RemoveWardrobeCategory { cat_hash: u32, for_nearest: bool, label: String },
 
     // Fun
     ExplodeAhead(f32),
     ExplodeAllVehicles,
     KillAllPeds,
     DeleteNearbyVehicles(f32),
+    DeleteNearbyPeds(f32),
     ClearArea(f32),
     PedCannon,
 }
@@ -199,10 +209,15 @@ pub struct Snapshot {
     pub active_vehs: usize,
     pub weathers: Vec<WeatherItem>,
     pub mod_options: Vec<ModOption>,
-    pub mod_status: String,
+    pub mod_status_zh: String,
+    pub mod_status_en: String,
     pub wardrobe_pieces: Vec<WardrobePiece>,
-    pub wardrobe_target: String,
-    pub toast: String,
+    pub wardrobe_target_zh: String,
+    pub wardrobe_target_en: String,
+    pub wardrobe_target_is_nearest: bool,
+    pub wardrobe_busy: bool,
+    pub toast_zh: String,
+    pub toast_en: String,
     pub toast_seq: u64,
 }
 
@@ -266,8 +281,14 @@ pub fn push_command(cmd: Command) {
 }
 
 pub fn set_toast(msg: impl Into<String>) {
+    let text = msg.into();
+    set_toast_bi(text.clone(), text);
+}
+
+pub fn set_toast_bi(zh: impl Into<String>, en: impl Into<String>) {
     if let Ok(mut s) = hub().snapshot.lock() {
-        s.toast = msg.into();
+        s.toast_zh = zh.into();
+        s.toast_en = en.into();
         s.toast_seq = s.toast_seq.wrapping_add(1);
     }
 }

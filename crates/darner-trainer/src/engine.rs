@@ -4,7 +4,7 @@
 //! the hooked game update tick (`on_tick`), consuming commands queued by the
 //! D3D12 overlay UI and publishing periodic `Snapshot` updates.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ use crate::offsets::{BuildOffsets, id, native, offsets_for_blake3};
 use crate::presets::append_saved_location;
 use crate::state::{
     Command, ModOption, Toggles, WardrobePiece, WeatherItem, hub, is_enabled_env, is_menu_open, latest_pad_sample,
-    presets, reload_saved_locations, set_toast,
+    presets, reload_saved_locations, set_toast_bi,
 };
 
 struct EngineRuntime {
@@ -27,36 +27,69 @@ struct EngineRuntime {
     state: Mutex<TickInternal>,
 }
 
+struct PendingPedSpawn {
+    hash: u64,
+    label: String,
+    as_npc: bool,
+    ticks_left: u32,
+}
+
+struct PendingOutfit {
+    handle: u32,
+    target_ped: usize,
+    target_entity_handle: u32,
+    for_nearest: bool,
+    ticks_left: u32,
+    label_zh: String,
+    label_en: String,
+}
+
 struct TickInternal {
     last_tick_time: Option<Instant>,
+    last_god_mode: bool,
+    last_veh_god_mode: bool,
+    last_veh_god_ref: ScriptRef,
     last_no_clip: bool,
     last_invisible: bool,
     last_time_scale: f32,
     last_sprint_mult: f32,
     last_never_wanted: bool,
+    last_ped_density: f32,
+    last_veh_density: f32,
     last_jump_held: bool,
     preset_cursor: usize,
     pending_spawn_handle: Option<u32>,
     pending_spawn_ticks: u32,
+    pending_ped_spawn: Option<PendingPedSpawn>,
+    pending_outfit: Option<PendingOutfit>,
     weathers_loaded: bool,
     meteor_cooldown: u32,
+    meteor_rng: u32,
 }
 
 impl Default for TickInternal {
     fn default() -> Self {
         Self {
             last_tick_time: None,
+            last_god_mode: false,
+            last_veh_god_mode: false,
+            last_veh_god_ref: ScriptRef::default(),
             last_no_clip: false,
             last_invisible: false,
             last_time_scale: 1.0,
             last_sprint_mult: 1.0,
             last_never_wanted: false,
+            last_ped_density: 1.0,
+            last_veh_density: 1.0,
             last_jump_held: false,
             preset_cursor: 0,
             pending_spawn_handle: None,
             pending_spawn_ticks: 0,
+            pending_ped_spawn: None,
+            pending_outfit: None,
             weathers_loaded: false,
             meteor_cooldown: 0,
+            meteor_rng: 0x1357_9bdf,
         }
     }
 }
@@ -64,6 +97,70 @@ impl Default for TickInternal {
 static ENGINE: OnceLock<EngineRuntime> = OnceLock::new();
 static IN_TICK: AtomicBool = AtomicBool::new(false);
 static TICK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// Static callback bridges for Xbox `give_item_core` & `appearance_build`.
+// ---------------------------------------------------------------------------
+
+static TX_GATE_DUMMY: [u8; 64] = [0u8; 64];
+
+static INV_RESTORE_PTR: AtomicU64 = AtomicU64::new(0);
+static INV_RESTORE_OWNER: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn inv_noop_cb() -> u64 {
+    0
+}
+
+unsafe extern "C" fn inv_restore_owner_cb() -> u64 {
+    let inv = INV_RESTORE_PTR.load(Ordering::Acquire) as usize;
+    if inv >= 0x10000 {
+        let orig = INV_RESTORE_OWNER.load(Ordering::Relaxed);
+        // SAFETY: `inv` is the validated `CInventory*` whose owner_id at `+0x8` is restored mid-transaction.
+        unsafe { ((inv + 8) as *mut u32).write_volatile(orig) };
+    }
+    0
+}
+
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct RageCallback {
+    ctx: usize,
+    fn_ptr: usize,
+    copy_fn: usize,
+    destroy_fn: usize,
+}
+
+impl RageCallback {
+    const fn zeroed() -> Self {
+        Self { ctx: 0, fn_ptr: 0, copy_fn: 0, destroy_fn: 0 }
+    }
+}
+
+static OUTFIT_CTX_HANDLE: AtomicU32 = AtomicU32::new(0);
+/// 0 = idle/pending, 1 = build succeeded, 2 = build failed.
+static OUTFIT_CB_STATE: AtomicU32 = AtomicU32::new(0);
+static OUTFIT_CB_HANDLE: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn outfit_copy_u32_cb(dst: *mut u32, src: *const u32) {
+    if !dst.is_null() && !src.is_null() {
+        // SAFETY: RAGE copies the 4-byte handle from `ctx` into its 16-byte aligned inline storage.
+        unsafe { dst.write(*src) };
+    }
+}
+
+unsafe extern "C" fn outfit_destroy_noop_cb(_ptr: *mut u8) {}
+
+unsafe extern "C" fn outfit_ok_cb(ctx: *const u32) {
+    let h = if !ctx.is_null() { unsafe { *ctx } } else { 0 };
+    OUTFIT_CB_HANDLE.store(h, Ordering::Relaxed);
+    OUTFIT_CB_STATE.store(1, Ordering::Release);
+}
+
+unsafe extern "C" fn outfit_fail_cb(ctx: *const u32) {
+    let h = if !ctx.is_null() { unsafe { *ctx } } else { 0 };
+    OUTFIT_CB_HANDLE.store(h, Ordering::Relaxed);
+    OUTFIT_CB_STATE.store(2, Ordering::Release);
+}
 
 /// Installs the trainer native scanner and per-frame tick hook on a mapped title image.
 ///
@@ -173,8 +270,9 @@ fn run_tick() {
         refresh_weathers(eng, &mut mem);
     }
 
-    // Check pending async cheat-spawned vehicle -> auto-warp inside if enabled.
     let toggles = crate::state::toggles();
+
+    // Check pending async cheat-spawned vehicle -> auto-warp inside if enabled.
     if st.pending_spawn_ticks > 0 {
         st.pending_spawn_ticks -= 1;
         if let Some(cur_h) = mem.read::<u32>(eng.base + eng.offs.cheat_last_veh_handle)
@@ -189,12 +287,22 @@ fn run_tick() {
             {
                 let new_ref = make_script_ref(eng, new_veh);
                 if ped_ref.is_valid() && new_ref.is_valid() {
-                    invoke_void(eng, native::SET_PED_INTO_VEHICLE, &[ped_ref.lo, ped_ref.hi, new_ref.lo, new_ref.hi, (-1i32) as u32 as u64]);
-                    set_toast("Spawned & warped into vehicle");
+                    invoke_void(
+                        eng,
+                        native::SET_PED_INTO_VEHICLE,
+                        &[ped_ref.lo, ped_ref.hi, new_ref.lo, new_ref.hi, (-1i32) as u32 as u64],
+                    );
+                    set_toast_bi("已刷出载具并自动上车", "Spawned & warped into vehicle");
                 }
             }
         }
     }
+
+    // Poll async ped streaming & CREATE_PED spawn / model swap.
+    poll_pending_ped_spawn(eng, &mut mem, &mut st, ped);
+
+    // Poll async Xbox Appearance build & apply (Strip / Remove Category).
+    poll_appearance_job(eng, &mut mem, &mut st, ped);
 
     // Drain & execute queued one-shot commands.
     let queued: Vec<Command> = hub()
@@ -203,7 +311,7 @@ fn run_tick() {
         .map(|mut q| q.drain(..).collect())
         .unwrap_or_default();
     for cmd in queued {
-        execute_command(eng, &mut mem, &mut st, ped, ped_ref, veh, veh_ref, cmd);
+        execute_command(eng, &mut mem, &mut st, &toggles, ped, ped_ref, veh, veh_ref, cmd);
     }
 
     // Apply continuous toggles.
@@ -245,8 +353,7 @@ fn current_vehicle(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize) -> Option
     }
     let handle = read_entity_handle(mem, ped)?;
     type GetPedVehFn = unsafe extern "C" fn(u32) -> usize;
-    // SAFETY: verified `get_ped_vehicle_by_handle` (+0x9ebe80) looks up the ped
-    // vehicle component and returns `[comp + 0x8a8]` (the `CVehicle*`) directly.
+    // SAFETY: verified `get_ped_vehicle_by_handle` (+0x9ebe80) returns `CVehicle*` directly.
     let func: GetPedVehFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_ped_vehicle_by_handle) };
     let v = unsafe { func(handle) };
     if v >= 0x10000 && mem.is_readable(v, 0xa0) {
@@ -280,12 +387,12 @@ fn read_wanted_level(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize) -> i32 
 
 fn set_wanted_level(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, level: i32) {
     let clamped = level.clamp(0, 6);
-    if clamped == 0 {
-        if let Some(info) = get_player_info(eng, mem, ped) {
-            type ClearFn = unsafe extern "C" fn(usize);
-            let clear_full: ClearFn = unsafe { std::mem::transmute(eng.base + eng.offs.clear_wanted_full) };
-            unsafe { clear_full(info) };
-        }
+    if clamped == 0
+        && let Some(info) = get_player_info(eng, mem, ped)
+    {
+        type ClearFn = unsafe extern "C" fn(usize);
+        let clear_full: ClearFn = unsafe { std::mem::transmute(eng.base + eng.offs.clear_wanted_full) };
+        unsafe { clear_full(info) };
     }
     type SetWantedFn = unsafe extern "C" fn(usize, i32, u32, u8, u8);
     let func: SetWantedFn = unsafe { std::mem::transmute(eng.base + eng.offs.set_wanted_level) };
@@ -321,6 +428,10 @@ fn refresh_weathers(eng: &EngineRuntime, mem: &mut SafeMem) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Inventory, Transaction Gate (`+0xabb6920`), Weapons/Items & Cash
+// ---------------------------------------------------------------------------
+
 fn read_cash(eng: &EngineRuntime) -> (i64, i64) {
     type CashFn = unsafe extern "C" fn() -> i64;
     let f_hand: CashFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_cash_hand) };
@@ -331,91 +442,62 @@ fn read_cash(eng: &EngineRuntime) -> (i64, i64) {
     (hand, total)
 }
 
-fn give_item_once(eng: &EngineRuntime, ped: usize, item_hash: u32) -> u32 {
-    #[repr(C, align(16))]
-    struct ZeroBuf([u8; 0x80]);
-    let mut out_txn: u32 = 0;
-    let mut buf1 = ZeroBuf([0u8; 0x80]);
-    let mut buf2 = ZeroBuf([0u8; 0x80]);
-    let mut buf3 = ZeroBuf([0u8; 0x80]);
-    type GiveFn = unsafe extern "C" fn(
-        *mut u32,
-        usize,
-        u32,
-        u32,
-        u8,
-        u8,
-        *mut ZeroBuf,
-        *mut ZeroBuf,
-        *mut ZeroBuf,
-    ) -> u32;
-    let func: GiveFn = unsafe { std::mem::transmute(eng.base + eng.offs.give_item_core) };
-    // SAFETY: signature verified from caller `+0x4dcf60`.
-    unsafe {
-        func(
-            &mut out_txn,
-            ped,
-            item_hash,
-            id::TXN_GIVE_ITEM,
-            0,
-            0,
-            &mut buf1,
-            &mut buf2,
-            &mut buf3,
-        );
-    }
-    out_txn
-}
-
-static CASH_RESTORE_INV: AtomicU64 = AtomicU64::new(0);
-static CASH_RESTORE_VAL: AtomicU64 = AtomicU64::new(0);
-
-unsafe extern "C" fn cash_noop_cb() -> u64 {
-    0
-}
-
-unsafe extern "C" fn cash_restore_cb() -> u64 {
-    let inv = CASH_RESTORE_INV.load(Ordering::Acquire) as usize;
-    if inv >= 0x10000 {
-        let orig = CASH_RESTORE_VAL.load(Ordering::Relaxed) as u32;
-        // SAFETY: `inv` is the validated `CInventory*` currently being restored during `give_item_core`.
-        unsafe { ((inv + 8) as *mut u32).write_volatile(orig) };
-    }
-    0
-}
-
-fn give_cash_amount(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, amount: u32) -> bool {
-    let amt = amount.clamp(1, i32::MAX as u32);
-    let Some(handle) = read_entity_handle(mem, ped) else {
-        return false;
-    };
+fn get_ped_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize) -> Option<usize> {
+    let handle = read_entity_handle(mem, ped)?;
     type GetInvFn = unsafe extern "C" fn(u32) -> usize;
     let get_inv: GetInvFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_ped_inv) };
-    // SAFETY: `get_ped_inv` (+0x50ab0d0) returns `[comp + 0x18]` (`CInventory*`) directly.
+    // SAFETY: verified `get_ped_inv` (+0x50ab0d0) returns `CInventory*` directly.
     let inv = unsafe { get_inv(handle) };
-    if inv < 0x10000 || !mem.is_readable(inv, 0x20) {
-        return false;
-    }
-    let Some(orig_val) = mem.read::<u32>(inv + 8) else {
-        return false;
-    };
+    (inv >= 0x10000 && mem.is_readable(inv, 0x20)).then_some(inv)
+}
 
+/// Temporarily unlocks the 4-slot Xbox transaction gate (`base + 0xabb6920`, stride `0xc58`)
+/// checked by `+0x52d3cd0` -> `+0x52d3d60`, executes `f`, and restores all `0x3190` bytes.
+fn with_tx_gate_unlocked<R>(eng: &EngineRuntime, mem: &mut SafeMem, f: impl FnOnce(&mut SafeMem) -> R) -> R {
+    const GATE_SIZE: usize = 0x3190;
+    const GATE_STRIDE: usize = 0xc58;
+    let gate = eng.base + eng.offs.tx_gate;
+    if !mem.is_readable(gate, GATE_SIZE) {
+        return f(mem);
+    }
+
+    let mut backup = vec![0u8; GATE_SIZE];
+    // SAFETY: validated `[gate, gate + GATE_SIZE)` readable in mapped `.data` / `.bss`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(gate as *const u8, backup.as_mut_ptr(), GATE_SIZE);
+    }
+
+    let dummy_addr = TX_GATE_DUMMY.as_ptr() as usize;
+    let _ = mem.write(gate + 0x04, 3u32);
+    for i in 0..4usize {
+        let ptr_off = 0xc80 + i * GATE_STRIDE;
+        if mem.read::<usize>(gate + ptr_off) == Some(0) {
+            let _ = mem.write(gate + ptr_off, dummy_addr);
+        }
+        let blk_off = 0x60 + i * GATE_STRIDE;
+        if mem.read::<i64>(gate + blk_off) == Some(-1) {
+            let _ = mem.write(gate + blk_off, 1i64);
+        }
+        if mem.read::<u32>(gate + blk_off + 8) == Some(0x2aa) {
+            let _ = mem.write(gate + blk_off + 8, 0u32);
+        }
+        // `word [blk + 0x10] == 0` causes `+0x52d3d60` to compare `""` vs `"http://example.com/"` -> true.
+        let _ = mem.write(gate + blk_off + 0x10, 0u16);
+    }
+
+    let res = f(mem);
+
+    // SAFETY: unconditionally restore the exact original bytes of `tx_gate`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(backup.as_ptr(), gate as *mut u8, GATE_SIZE);
+    }
+    res
+}
+
+/// Calls Xbox `give_item_core (+0x4dd290)` with `tx_gate` unlocked and `0xc0000001` owner fallback.
+fn give_item_with_gate(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, item_hash: u32) -> u32 {
     #[repr(C, align(16))]
     struct CbBuf([u8; 0x80]);
-    let mut out_txn: u32 = 0;
-    let mut buf1 = CbBuf([0u8; 0x80]);
-    let mut buf2 = CbBuf([0u8; 0x80]);
-    let mut buf3 = CbBuf([0u8; 0x80]);
-    let noop_ptr = (cash_noop_cb as *const () as usize as u64).to_le_bytes();
-    let restore_ptr = (cash_restore_cb as *const () as usize as u64).to_le_bytes();
-    buf1.0[0x60..0x68].copy_from_slice(&noop_ptr);
-    buf2.0[0x30..0x38].copy_from_slice(&restore_ptr);
-    buf3.0[0x30..0x38].copy_from_slice(&noop_ptr);
-
-    CASH_RESTORE_VAL.store(u64::from(orig_val), Ordering::Relaxed);
-    CASH_RESTORE_INV.store(inv as u64, Ordering::Release);
-    let _ = mem.write(inv + 8, amt);
-
     type GiveFn = unsafe extern "C" fn(
         *mut u32,
         usize,
@@ -428,23 +510,224 @@ fn give_cash_amount(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, amount: 
         *mut CbBuf,
     ) -> u32;
     let func: GiveFn = unsafe { std::mem::transmute(eng.base + eng.offs.give_item_core) };
-    // SAFETY: signature verified from caller `+0x4dcf60`; `[inv + 8]` restored unconditionally below.
-    unsafe {
-        func(
-            &mut out_txn,
-            ped,
-            id::CASH_ITEM,
-            id::TXN_GIVE_ITEM,
-            0,
-            0,
-            &mut buf1,
-            &mut buf2,
-            &mut buf3,
-        );
+
+    with_tx_gate_unlocked(eng, mem, |mem| {
+        // Pass 1: clean native call with tx_gate unlocked.
+        let mut out_txn: u32 = 0;
+        let mut buf1 = CbBuf([0u8; 0x80]);
+        let mut buf2 = CbBuf([0u8; 0x80]);
+        let mut buf3 = CbBuf([0u8; 0x80]);
+        // SAFETY: signature verified from `+0x4dd290` / `+0x4dd4e0`.
+        unsafe {
+            func(
+                &mut out_txn,
+                ped,
+                item_hash,
+                id::TXN_GIVE_ITEM,
+                0,
+                0,
+                &mut buf1,
+                &mut buf2,
+                &mut buf3,
+            );
+        }
+        if out_txn != 0 {
+            return out_txn;
+        }
+
+        // Pass 2: temporarily spoof `[inv + 8]` (`owner_id`) to `0xc0000001` so `+0x4dd0a0` passes,
+        // restoring original owner_id via `buf1[+0x58]` callback right before commit at `+0x4dd61f`.
+        let Some(inv) = get_ped_inventory(eng, mem, ped) else {
+            return 0;
+        };
+        let Some(orig_owner) = mem.read::<u32>(inv + 8) else {
+            return 0;
+        };
+        if orig_owner == id::INV_OWNER_MAIN {
+            return 0;
+        }
+
+        let mut buf1 = CbBuf([0u8; 0x80]);
+        let mut buf2 = CbBuf([0u8; 0x80]);
+        let mut buf3 = CbBuf([0u8; 0x80]);
+        let noop_bytes = (inv_noop_cb as *const () as usize as u64).to_le_bytes();
+        let restore_bytes = (inv_restore_owner_cb as *const () as usize as u64).to_le_bytes();
+        // Exact callback offsets verified at Xbox `+0x4dd5fa..+0x4dd64a`:
+        //   +0x50 = noop, +0x58 = invoked at +0x4dd61f right after 0x4dd0a0, +0x60 = noop.
+        buf1.0[0x50..0x58].copy_from_slice(&noop_bytes);
+        buf1.0[0x58..0x60].copy_from_slice(&restore_bytes);
+        buf1.0[0x60..0x68].copy_from_slice(&noop_bytes);
+
+        INV_RESTORE_OWNER.store(orig_owner, Ordering::Relaxed);
+        INV_RESTORE_PTR.store(inv as u64, Ordering::Release);
+        let _ = mem.write(inv + 8, id::INV_OWNER_MAIN);
+
+        unsafe {
+            func(
+                &mut out_txn,
+                ped,
+                item_hash,
+                id::TXN_GIVE_ITEM,
+                0,
+                0,
+                &mut buf1,
+                &mut buf2,
+                &mut buf3,
+            );
+        }
+
+        let _ = mem.write(inv + 8, orig_owner);
+        INV_RESTORE_PTR.store(0, Ordering::Release);
+        out_txn
+    })
+}
+
+struct CashEntry {
+    item_ptr: usize,
+    amount: i64,
+    loc_hash: u32,
+}
+
+/// Walks the player's `CInventory` SwissTable (`inv->data +0x60/+0x68`, group stride `0x190`)
+/// to locate live `CASH_ITEM` (`0x7c407083`) item pointers whose `i64` quantity lives at `+0x18`.
+fn find_cash_items_in_inventory(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize) -> Vec<CashEntry> {
+    let mut found = Vec::new();
+    let Some(inv) = get_ped_inventory(eng, mem, ped) else {
+        return found;
+    };
+    let Some(inv_data) = mem.read::<usize>(inv + 0x10) else {
+        return found;
+    };
+    if inv_data < 0x10000 || !mem.is_readable(inv_data, 0x78) {
+        return found;
     }
-    let _ = mem.write(inv + 8, orig_val);
-    CASH_RESTORE_INV.store(0, Ordering::Release);
-    true
+    let groups_count = mem.read::<u32>(inv_data + 0x60).unwrap_or(0) as usize;
+    let groups_ptr = mem.read::<usize>(inv_data + 0x68).unwrap_or(0);
+    if groups_count == 0 || groups_count > 4096 || groups_ptr < 0x10000 {
+        return found;
+    }
+
+    let mut seen_ptrs = std::collections::HashSet::new();
+    for g in 0..groups_count {
+        let group = groups_ptr + g * 0x190;
+        if !mem.is_readable(group, 0x190) {
+            break;
+        }
+        for slot in 0..16usize {
+            let Some(ctrl) = mem.read::<i8>(group + slot) else { break };
+            if ctrl < 0 {
+                continue;
+            }
+            // Verified at Xbox `+0x5416558`: `bucket = *(usize*)(group + 0x20 + slot * 0x18)`.
+            let Some(bucket) = mem.read::<usize>(group + 0x20 + slot * 0x18) else { continue };
+            if bucket < 0x10000 || !mem.is_readable(bucket, 0x48) {
+                continue;
+            }
+
+            // Layout A (verified at `+0x2ecb9fb` & `+0x2eb6ca0`): bucket holds `(items_arr @ +8, count @ +0x10)`.
+            if let Some(items_arr) = mem.read::<usize>(bucket + 0x08)
+                && let Some(items_cnt) = mem.read::<u16>(bucket + 0x10)
+                && items_arr >= 0x10000
+                && items_cnt > 0
+                && items_cnt <= 256
+                && mem.is_readable(items_arr, (items_cnt as usize) * 8)
+            {
+                for i in 0..items_cnt as usize {
+                    let Some(item_ptr) = mem.read::<usize>(items_arr + i * 8) else { break };
+                    if item_ptr < 0x10000 || !mem.is_readable(item_ptr, 0x48) {
+                        continue;
+                    }
+                    if let Some(def_ptr) = mem.read::<usize>(item_ptr + 0x38)
+                        && def_ptr >= 0x10000
+                        && mem.read::<u32>(def_ptr + 8) == Some(id::CASH_ITEM)
+                        && seen_ptrs.insert(item_ptr)
+                    {
+                        let amount = mem.read::<i64>(item_ptr + 0x18).unwrap_or(0);
+                        let loc_hash = mem.read::<u32>(item_ptr + 0x40).unwrap_or(0);
+                        found.push(CashEntry { item_ptr, amount, loc_hash });
+                    }
+                }
+            }
+
+            // Layout B (fallback): bucket pointer is itself an item struct.
+            if let Some(def_ptr) = mem.read::<usize>(bucket + 0x38)
+                && def_ptr >= 0x10000
+                && mem.read::<u32>(def_ptr + 8) == Some(id::CASH_ITEM)
+                && seen_ptrs.insert(bucket)
+            {
+                let amount = mem.read::<i64>(bucket + 0x18).unwrap_or(0);
+                let loc_hash = mem.read::<u32>(bucket + 0x40).unwrap_or(0);
+                found.push(CashEntry { item_ptr: bucket, amount, loc_hash });
+            }
+        }
+    }
+    found
+}
+
+/// Writes exact on-hand cash directly into `CInventory` (`[cash_item + 0x18]`),
+/// bootstrapping a cash entry via `give_item_with_gate` if the player currently has `$0` and no stack.
+fn set_hand_cash_exact(eng: &EngineRuntime, mem: &mut SafeMem, ped: usize, target: i64) -> Result<(i64, i64, i64), (&'static str, &'static str)> {
+    let target = target.clamp(0, 999_999_999);
+    let (before_hand, _) = read_cash(eng);
+
+    let mut entries = find_cash_items_in_inventory(eng, mem, ped);
+    if entries.is_empty() && target > 0 {
+        // Player had no cash stack in CInventory yet -> create one via unlocked tx_gate, then rewrite its quantity.
+        let _ = give_item_with_gate(eng, mem, ped, id::CASH_ITEM);
+        entries = find_cash_items_in_inventory(eng, mem, ped);
+    }
+
+    if entries.is_empty() {
+        return Err(("未找到角色背包现金条目（请先进入自由探索状态）", "No cash item entry found in ped inventory"));
+    }
+
+    // Order candidates: prefer `CASH_LOC_HAND`, then matching `before_hand`, then remaining entries.
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| {
+        let e = &entries[i];
+        if e.loc_hash == id::CASH_LOC_HAND {
+            0u8
+        } else if e.amount == before_hand {
+            1u8
+        } else {
+            2u8
+        }
+    });
+
+    // Probe ordered candidates against the game's live `get_cash_hand` getter so we always
+    // update the exact on-hand cash entry and never clobber an unrelated stash bucket.
+    let mut final_pair = read_cash(eng);
+    let mut verified = false;
+    for &idx in &order {
+        let e = &entries[idx];
+        let orig_amt = e.amount;
+        if !mem.write(e.item_ptr + 0x18, target) {
+            continue;
+        }
+        let (h, t) = read_cash(eng);
+        if h == target || (target != before_hand && h != before_hand) {
+            final_pair = (h, t);
+            verified = true;
+            break;
+        }
+        // Not the hand-cash bucket -> restore its original balance and try the next candidate.
+        let _ = mem.write(e.item_ptr + 0x18, orig_amt);
+    }
+
+    if !verified && !order.is_empty() {
+        let e = &entries[order[0]];
+        if !mem.write(e.item_ptr + 0x18, target) {
+            return Err(("写入背包现金内存失败", "Failed to write inventory cash quantity"));
+        }
+        final_pair = read_cash(eng);
+    }
+
+    let (after_hand, after_total) = final_pair;
+    if let Ok(mut s) = hub().snapshot.lock() {
+        s.cash_hand = after_hand;
+        s.cash_total = after_total;
+    }
+    Ok((before_hand, after_hand, after_total))
 }
 
 fn set_entity_velocity(eng: &EngineRuntime, ent_ref: ScriptRef, v: Vec3) {
@@ -454,135 +737,506 @@ fn set_entity_velocity(eng: &EngineRuntime, ent_ref: ScriptRef, v: Vec3) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Mod Shop (`g_VehLookSetDB +0xa922f20` + `ExpandLookSet +0x32ec820`)
+// ---------------------------------------------------------------------------
+
+#[repr(C, align(16))]
+struct ExpandLookSetOut {
+    capacity: u32,
+    count: u32,
+    ptr: *mut u32,
+}
+
 fn load_mod_shop(eng: &EngineRuntime, mem: &mut SafeMem, veh: Option<usize>, veh_ref: ScriptRef) {
     let Some(v) = veh else {
         if let Ok(mut s) = hub().snapshot.lock() {
             s.mod_options.clear();
-            s.mod_status = "Sit in a vehicle first".to_string();
+            s.mod_status_zh = "请先进入一辆载具".to_string();
+            s.mod_status_en = "Sit in a vehicle first".to_string();
         }
-        set_toast("Mod Shop: sit in a vehicle first");
+        set_toast_bi("改装店：请先进入一辆载具", "Mod Shop: sit in a vehicle first");
         return;
     };
+
     let mut options = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let p = presets();
 
-    // Strategy 1: probe all known vehicle recipes from companion presets via HAS_VEHICLE_RECIPE + LookSetDB.
-    // Strategy 2: walk `g_LookSetDB` (`+0x85681b0`) & `g_RecipeDataBase` (`+0xab83ec0`) for live recipes.
-    if let Some(look_db) = mem.read::<usize>(eng.base + eng.offs.look_set_db)
-        && look_db >= 0x10000
-        && let Some(recipe_base) = mem.read::<usize>(eng.base + eng.offs.recipe_db)
+    let check_fitted = |h: u32| -> bool {
+        if veh_ref.is_valid() {
+            invoke_raw(eng, native::HAS_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(h)])
+                .map(|r| (r[0] & 0xff) != 0)
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    };
+
+    let push_recipe = |options: &mut Vec<ModOption>, seen: &mut std::collections::HashSet<u32>, h: u32, cat_hash: u32| {
+        if h == 0 || !seen.insert(h) {
+            return;
+        }
+        let fitted = check_fitted(h);
+        let name = p
+            .lookup_recipe_name(h)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("改装项 0x{h:08X}"));
+        options.push(ModOption { hash: h, name, category_hash: cat_hash, fitted });
+    };
+
+    let recipe_base = mem.read::<usize>(eng.base + eng.offs.recipe_db).unwrap_or(0);
+
+    // Strategy 1 (exact Xbox path): look up this vehicle's LookSet hash via `get_veh_look_comp (+0x4e68150)`,
+    // locate it inside `g_VehLookSetDB (+0xa922f20)`, and expand its compatible recipes via `ExpandLookSet (+0x32ec820)`.
+    if let Some(veh_handle) = read_entity_handle(mem, v)
         && recipe_base >= 0x10000
-        && let Some(count) = mem.read::<u32>(look_db + 0x14)
-        && let Some(offsets_ptr) = mem.read::<usize>(look_db + 0x18)
-        && offsets_ptr >= 0x10000
+    {
+        type GetVehLookFn = unsafe extern "C" fn(u32) -> usize;
+        let get_look: GetVehLookFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_veh_look_comp) };
+        let look_comp = unsafe { get_look(veh_handle) };
+        if look_comp >= 0x10000
+            && mem.is_readable(look_comp, 0x300)
+            && let Some(look_set_hash) = mem.read::<u32>(look_comp + 0x2e0)
+            && look_set_hash != 0
+            && let Some(ls_db) = mem.read::<usize>(eng.base + eng.offs.veh_look_set_db)
+            && ls_db >= 0x10000
+            && let Some(count) = mem.read::<u32>(ls_db + 0x14)
+            && let Some(offs_ptr) = mem.read::<usize>(ls_db + 0x18)
+            && offs_ptr >= 0x10000
+        {
+            let limit = (count as usize).min(4096);
+            for i in 0..limit {
+                let Some(rel) = mem.read::<u32>(offs_ptr + i * 4) else { break };
+                if rel == 0 {
+                    continue;
+                }
+                let entry = recipe_base + (rel as usize);
+                if !mem.is_readable(entry, 0x30) {
+                    continue;
+                }
+                let kind = mem.read::<u8>(entry + 0x19).unwrap_or(0);
+                let hash = mem.read::<u32>(entry + 0x20).unwrap_or(0);
+                if kind == 1 && hash == look_set_hash {
+                    type ExpandFn = unsafe extern "C" fn(usize, *mut ExpandLookSetOut);
+                    type RageFreeFn = unsafe extern "C" fn(*mut u32);
+                    let expand: ExpandFn = unsafe { std::mem::transmute(eng.base + eng.offs.expand_look_set) };
+                    let rfree: RageFreeFn = unsafe { std::mem::transmute(eng.base + eng.offs.rage_free) };
+                    let mut out = ExpandLookSetOut { capacity: 0, count: 0, ptr: std::ptr::null_mut() };
+                    // SAFETY: `entry` validated in `g_VehLookSetDB`, `ExpandLookSet` allocates via `rage_alloc` at `+0x4d9c140`.
+                    unsafe { expand(entry, &mut out as *mut ExpandLookSetOut) };
+                    if !out.ptr.is_null() && out.count > 0 && out.count <= 2048 {
+                        for k in 0..out.count as usize {
+                            let h = unsafe { *out.ptr.add(k) };
+                            push_recipe(&mut options, &mut seen, h, look_set_hash);
+                        }
+                    }
+                    if !out.ptr.is_null() {
+                        unsafe { rfree(out.ptr) };
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Strategy 2: walk live `g_VehRecipeDB (+0xab83eb8)` for recipes registered on this build.
+    if recipe_base >= 0x10000
+        && let Some(vr_db) = mem.read::<usize>(eng.base + eng.offs.veh_recipe_db)
+        && vr_db >= 0x10000
+        && let Some(count) = mem.read::<u32>(vr_db + 0x14)
+        && let Some(offs_ptr) = mem.read::<usize>(vr_db + 0x18)
+        && offs_ptr >= 0x10000
     {
         let limit = (count as usize).min(2048);
-        let mut seen = std::collections::HashSet::new();
         for i in 0..limit {
-            let Some(rel) = mem.read::<u32>(offsets_ptr + i * 4) else { break };
+            let Some(rel) = mem.read::<u32>(offs_ptr + i * 4) else { break };
             if rel == 0 {
                 continue;
             }
             let entry = recipe_base + (rel as usize);
             let Some(h) = mem.read::<u32>(entry + 0x20) else { continue };
-            if h == 0 || !seen.insert(h) {
+            if h == 0 || seen.contains(&h) {
                 continue;
             }
-            let fitted = if veh_ref.is_valid() {
-                invoke_raw(eng, native::HAS_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(h)])
-                    .map(|r| (r[0] & 0xff) != 0)
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            if fitted || p.recipes.contains_key(&h) {
-                let name = p
-                    .lookup_recipe_name(h)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Recipe 0x{h:08X}"));
-                let cat_hash = mem.read::<u32>(entry + 0x18).unwrap_or(0);
-                options.push(ModOption { hash: h, name, category_hash: cat_hash, fitted });
+            if check_fitted(h) || (options.len() < 256 && p.recipes.contains_key(&h)) {
+                let cat = mem.read::<u32>(entry + 0x18).unwrap_or(0);
+                push_recipe(&mut options, &mut seen, h, cat);
             }
         }
     }
 
-    // Also include companion recipes that weren't in LookSetDB's first pass so user can fit any part.
-    if options.len() < 16 && !p.recipes.is_empty() {
+    // Strategy 3: include companion presets recipes if the vehicle LookSet yielded few items.
+    if options.len() < 24 && !p.recipes.is_empty() {
         let mut sorted: Vec<(u32, &String)> = p.recipes.iter().map(|(&h, n)| (h, n)).collect();
         sorted.sort_by(|a, b| a.1.cmp(b.1));
-        for (h, name) in sorted.into_iter().take(400) {
-            if options.iter().any(|o| o.hash == h) {
-                continue;
-            }
-            let fitted = if veh_ref.is_valid() {
-                invoke_raw(eng, native::HAS_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(h)])
-                    .map(|r| (r[0] & 0xff) != 0)
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            options.push(ModOption { hash: h, name: name.clone(), category_hash: 0, fitted });
+        for (h, _) in sorted.into_iter().take(400) {
+            push_recipe(&mut options, &mut seen, h, 0);
         }
     }
 
     options.sort_by(|a, b| b.fitted.cmp(&a.fitted).then_with(|| a.name.cmp(&b.name)));
     let n = options.len();
-    let _ = v;
+    let fitted_cnt = options.iter().filter(|o| o.fitted).count();
     if let Ok(mut s) = hub().snapshot.lock() {
         s.mod_options = options;
-        s.mod_status = format!("{n} recipes loaded");
+        s.mod_status_zh = format!("已载入 {n} 项改装（当前已装 {fitted_cnt} 项）");
+        s.mod_status_en = format!("{n} recipes loaded ({fitted_cnt} fitted)");
     }
-    set_toast(format!("Mod Shop: {n} recipes loaded"));
+    set_toast_bi(
+        format!("改装店：已载入 {n} 项改装（已装 {fitted_cnt} 项）"),
+        format!("Mod Shop: {n} recipes loaded ({fitted_cnt} fitted)"),
+    );
 }
 
-fn read_wardrobe_pieces(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usize, target_label: &str) {
+// ---------------------------------------------------------------------------
+// Wardrobe & Naked Strip (Xbox `get_ped_comp7 +0x50a16e0` + Appearance Pipeline)
+// ---------------------------------------------------------------------------
+
+fn read_wardrobe_pieces(eng: &EngineRuntime, mem: &mut SafeMem, target_ped: usize, for_nearest: bool) {
+    let (target_zh, target_en) = if for_nearest { ("最近行人", "Nearest Ped") } else { ("自己", "Me") };
     let Some(handle) = read_entity_handle(mem, target_ped) else {
-        set_toast("Wardrobe: invalid ped");
+        set_toast_bi("衣柜：角色句柄无效", "Wardrobe: invalid ped");
         return;
     };
     type GetComp7Fn = unsafe extern "C" fn(u32) -> usize;
     let func: GetComp7Fn = unsafe { std::mem::transmute(eng.base + eng.offs.get_ped_comp7) };
+    // SAFETY: verified `get_ped_comp7` = `+0x50a16e0` (component slot 7).
     let comp7 = unsafe { func(handle) };
-    if comp7 < 0x10000 || !mem.is_readable(comp7, 0x170) {
-        set_toast("Wardrobe: ped has no appearance component");
+    if comp7 < 0x10000 || !mem.is_readable(comp7, 0x1a0) {
+        set_toast_bi("衣柜：该角色没有外观组件", "Wardrobe: ped has no appearance component");
         return;
     }
     let count = mem.read::<u32>(comp7 + 0x160).unwrap_or(0) as usize;
-    let chunks_ptr = mem.read::<usize>(comp7 + 0x168).unwrap_or(0);
-    if count == 0 || count > 256 || chunks_ptr < 0x10000 {
-        set_toast(format!("Wardrobe: 0 pieces on {target_label}"));
+    if count == 0 || count > 256 {
+        if let Ok(mut s) = hub().snapshot.lock() {
+            s.wardrobe_pieces.clear();
+            s.wardrobe_target_zh = target_zh.to_string();
+            s.wardrobe_target_en = target_en.to_string();
+            s.wardrobe_target_is_nearest = for_nearest;
+        }
+        set_toast_bi(
+            format!("衣柜：{target_zh}当前有 0 件可读取穿戴"),
+            format!("Wardrobe: 0 pieces on {target_en}"),
+        );
         return;
     }
+
     let p = presets();
-    let mut pieces = Vec::new();
+    let mut pieces = Vec::with_capacity(count);
     for idx in 0..count {
         let chunk_idx = idx / 3;
-        let slot = idx % 3;
-        let Some(chunk) = mem.read::<usize>(chunks_ptr + chunk_idx * 8) else { break };
-        if chunk < 0x10000 {
+        let slot_idx = idx % 3;
+        // Verified Xbox inline chunk pointer array starting directly at `comp7 + 0x168`.
+        let Some(chunk) = mem.read::<usize>(comp7 + 0x168 + chunk_idx * 8) else { break };
+        if chunk < 0x10000 || !mem.is_readable(chunk + slot_idx * 0x28, 0x28) {
             continue;
         }
-        let item_addr = chunk + slot * 0x28;
-        let piece_hash = mem.read::<u32>(item_addr + 0x08).unwrap_or(0);
-        let info_ptr = mem.read::<usize>(item_addr).unwrap_or(0);
-        let cat_hash = if info_ptr >= 0x10000 {
-            mem.read::<u32>(info_ptr + 0x54).unwrap_or(0)
+        let slot_addr = chunk + slot_idx * 0x28;
+        let item_desc = mem.read::<usize>(slot_addr).unwrap_or(0);
+        let info_ptr = mem.read::<usize>(slot_addr + 0x08).unwrap_or(0);
+
+        let mut cat_hash = if item_desc >= 0x10000 && mem.is_readable(item_desc, 0x58) {
+            mem.read::<u32>(item_desc + 0x54).unwrap_or(0)
         } else {
             0
         };
-        let is_body = cat_hash == id::CAT_HEAD;
+        let piece_hash = if info_ptr >= 0x10000 && mem.is_readable(info_ptr, 0x14) {
+            if cat_hash == 0 {
+                cat_hash = mem.read::<u32>(info_ptr + 0x0c).unwrap_or(0);
+            }
+            mem.read::<u32>(info_ptr).unwrap_or(0)
+        } else {
+            mem.read::<u32>(slot_addr + 0x08).unwrap_or(0)
+        };
+
         let name = p
             .lookup_clothing_name(piece_hash)
+            .or_else(|| p.lookup_clothing_name(cat_hash))
             .map(str::to_string)
             .unwrap_or_else(|| format!("0x{piece_hash:08X}"));
+        let low = name.to_ascii_lowercase();
+        let is_body = cat_hash == id::CAT_HEAD
+            || low.contains("body")
+            || low.contains("head")
+            || low.contains("hair")
+            || low.contains("eyes")
+            || low.contains("teeth");
         pieces.push(WardrobePiece { category_hash: cat_hash, piece_hash, name, is_body });
     }
+
     let n = pieces.len();
     if let Ok(mut s) = hub().snapshot.lock() {
         s.wardrobe_pieces = pieces;
-        s.wardrobe_target = target_label.to_string();
+        s.wardrobe_target_zh = target_zh.to_string();
+        s.wardrobe_target_en = target_en.to_string();
+        s.wardrobe_target_is_nearest = for_nearest;
     }
-    set_toast(format!("Wardrobe: {n} pieces ({target_label})"));
+    set_toast_bi(
+        format!("衣柜：已读取{target_zh}的 {n} 件穿戴"),
+        format!("Wardrobe: {n} pieces ({target_en})"),
+    );
+}
+
+fn release_appearance_handle(eng: &EngineRuntime, handle: u32) {
+    if handle == 0 || handle == u32::MAX {
+        return;
+    }
+    type ReleaseFn = unsafe extern "C" fn(u32);
+    let rel: ReleaseFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_release) };
+    unsafe { rel(handle) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_appearance_job(
+    eng: &EngineRuntime,
+    mem: &mut SafeMem,
+    st: &mut TickInternal,
+    target_ped: usize,
+    for_nearest: bool,
+    capture_mode: u8,
+    remove_cat: Option<u32>,
+    label_zh: String,
+    label_en: String,
+) {
+    if st.pending_outfit.is_some() {
+        set_toast_bi("衣柜：上一套外观仍在加载中，请稍候", "Wardrobe: previous outfit is still loading");
+        return;
+    }
+    let Some(target_entity_handle) = read_entity_handle(mem, target_ped) else {
+        set_toast_bi("衣柜：目标角色无效", "Wardrobe: invalid target ped");
+        return;
+    };
+
+    type NewReqFn = unsafe extern "C" fn(*mut u32, *mut u8, u32);
+    type LookupSlotFn = unsafe extern "C" fn(u32) -> usize;
+    type CapturePedFn = unsafe extern "C" fn(usize, u32, u8) -> u8;
+    type RemoveCatFn = unsafe extern "C" fn(u32, u32, usize) -> u8;
+    type BuildFn = unsafe extern "C" fn(u32, u32, *const RageCallback, *const RageCallback) -> u8;
+
+    let new_req: NewReqFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_new_req) };
+    let lookup_slot: LookupSlotFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_lookup_slot) };
+    let capture_ped: CapturePedFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_capture_ped) };
+    let remove_cat_fn: RemoveCatFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_remove_cat) };
+    let build_fn: BuildFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_build) };
+
+    let mut handle: u32 = 0;
+    let mut reused: u8 = 0;
+    unsafe { new_req(&mut handle, &mut reused, 2) };
+    if handle == 0 || handle == u32::MAX {
+        set_toast_bi("衣柜：无可用外观槽位", "Wardrobe: no free appearance slot");
+        return;
+    }
+
+    let slot = unsafe { lookup_slot(handle) };
+    if slot < 0x10000 || !mem.is_readable(slot, 0x80) || mem.read::<u8>(slot + 0x7c).unwrap_or(1) != 0 {
+        release_appearance_handle(eng, handle);
+        set_toast_bi("衣柜：外观槽位当前不可用", "Wardrobe: appearance slot not usable");
+        return;
+    }
+    // Mark slot `in_use` (`[slot + 0x7b] = 1`), matching Xbox & PS5 appearance manager contract.
+    let _ = mem.write(slot + 0x7b, 1u8);
+
+    // `capture_mode = 0`: body, head & hair only (Strip). `capture_mode = 2`: full current outfit.
+    let captured = unsafe { capture_ped(target_ped, handle, capture_mode) };
+    if captured == 0 {
+        release_appearance_handle(eng, handle);
+        set_toast_bi("衣柜：无法读取该角色外观", "Wardrobe: could not capture ped look");
+        return;
+    }
+
+    if let Some(cat) = remove_cat {
+        let removed = unsafe { remove_cat_fn(handle, cat, 0) };
+        if removed == 0 {
+            release_appearance_handle(eng, handle);
+            set_toast_bi(
+                "衣柜：该部件不在当前穿戴中（请重新读取列表）",
+                "Wardrobe: piece not in current look (refresh list)",
+            );
+            return;
+        }
+    }
+
+    OUTFIT_CTX_HANDLE.store(handle, Ordering::Relaxed);
+    OUTFIT_CB_HANDLE.store(0, Ordering::Relaxed);
+    OUTFIT_CB_STATE.store(0, Ordering::Release);
+
+    let ctx_ptr = (&OUTFIT_CTX_HANDLE as *const AtomicU32) as usize;
+    let ok_cb = RageCallback {
+        ctx: ctx_ptr,
+        fn_ptr: outfit_ok_cb as *const () as usize,
+        copy_fn: outfit_copy_u32_cb as *const () as usize,
+        destroy_fn: outfit_destroy_noop_cb as *const () as usize,
+    };
+    let fail_cb = RageCallback {
+        ctx: ctx_ptr,
+        fn_ptr: outfit_fail_cb as *const () as usize,
+        copy_fn: outfit_copy_u32_cb as *const () as usize,
+        destroy_fn: outfit_destroy_noop_cb as *const () as usize,
+    };
+
+    let started = unsafe { build_fn(handle, 1, &ok_cb as *const RageCallback, &fail_cb as *const RageCallback) };
+    if started == 0 {
+        release_appearance_handle(eng, handle);
+        set_toast_bi("衣柜：启动外观构建失败", "Wardrobe: appearance build failed to start");
+        return;
+    }
+
+    st.pending_outfit = Some(PendingOutfit {
+        handle,
+        target_ped,
+        target_entity_handle,
+        for_nearest,
+        ticks_left: 360,
+        label_zh: label_zh.clone(),
+        label_en: label_en.clone(),
+    });
+    if let Ok(mut s) = hub().snapshot.lock() {
+        s.wardrobe_busy = true;
+    }
+    set_toast_bi(format!("正在应用：{label_zh}..."), format!("Applying: {label_en}..."));
+}
+
+fn poll_appearance_job(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickInternal, player_ped: usize) {
+    let Some(mut job) = st.pending_outfit.take() else {
+        return;
+    };
+    let cb_state = OUTFIT_CB_STATE.load(Ordering::Acquire);
+    if cb_state == 0 {
+        if job.ticks_left > 1 {
+            job.ticks_left -= 1;
+            st.pending_outfit = Some(job);
+            return;
+        }
+        // Timed out.
+        release_appearance_handle(eng, job.handle);
+        if let Ok(mut s) = hub().snapshot.lock() {
+            s.wardrobe_busy = false;
+        }
+        set_toast_bi("衣柜：外观加载超时", "Wardrobe: outfit build timed out");
+        return;
+    }
+
+    OUTFIT_CB_STATE.store(0, Ordering::Release);
+    if let Ok(mut s) = hub().snapshot.lock() {
+        s.wardrobe_busy = false;
+    }
+
+    if cb_state == 1 {
+        let target = if !job.for_nearest {
+            Some(player_ped)
+        } else if job.target_ped >= 0x10000
+            && mem.is_readable(job.target_ped, 0xa0)
+            && read_entity_handle(mem, job.target_ped) == Some(job.target_entity_handle)
+        {
+            Some(job.target_ped)
+        } else {
+            None
+        };
+
+        if let Some(ped_ptr) = target {
+            type ApplyFn = unsafe extern "C" fn(usize, u32, *const RageCallback, *const RageCallback) -> u8;
+            let apply_fn: ApplyFn = unsafe { std::mem::transmute(eng.base + eng.offs.appearance_apply) };
+            let zero_cb = RageCallback::zeroed();
+            let applied = unsafe { apply_fn(ped_ptr, job.handle, &zero_cb, &zero_cb) };
+            release_appearance_handle(eng, job.handle);
+            if applied != 0 {
+                read_wardrobe_pieces(eng, mem, ped_ptr, job.for_nearest);
+                set_toast_bi(format!("已完成：{}", job.label_zh), format!("Applied: {}", job.label_en));
+            } else {
+                set_toast_bi(
+                    format!("衣柜：应用失败（{}）", job.label_zh),
+                    format!("Wardrobe: apply failed ({})", job.label_en),
+                );
+            }
+        } else {
+            release_appearance_handle(eng, job.handle);
+            set_toast_bi("衣柜：目标行人已离开", "Wardrobe: target ped no longer valid");
+        }
+    } else {
+        release_appearance_handle(eng, job.handle);
+        set_toast_bi(
+            format!("衣柜：构建失败（{}）", job.label_zh),
+            format!("Wardrobe: build failed ({})", job.label_en),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async Model Swap & NPC Spawn (`REQUEST_MODEL` + `CREATE_PED`)
+// ---------------------------------------------------------------------------
+
+fn poll_pending_ped_spawn(eng: &EngineRuntime, mem: &mut SafeMem, st: &mut TickInternal, ped: usize) {
+    let Some(mut job) = st.pending_ped_spawn.take() else {
+        return;
+    };
+    if job.ticks_left == 0 {
+        set_toast_bi(
+            format!("模型加载超时或未注册：{}", job.label),
+            format!("Model load timed out / not registered: {}", job.label),
+        );
+        return;
+    }
+    job.ticks_left -= 1;
+
+    // Retry every 3 ticks so streaming has time to commit the archetype.
+    if job.ticks_left % 3 == 0 {
+        invoke_void(eng, native::REQUEST_MODEL, &[job.hash]);
+        if let Some(pos) = read_entity_pos(mem, ped) {
+            let fwd = read_entity_forward(mem, ped).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+            let spawn_pos = Vec3::new(pos.x + fwd.x * 2.2, pos.y + fwd.y * 2.2, pos.z + 0.15);
+            let heading = fwd.y.atan2(fwd.x).to_degrees();
+            let [plo, phi] = vec3_slots(spawn_pos);
+            // Verified at Xbox `+0x4c132f0`: 6 u64 slots `[pos_lo, pos_hi, f32(heading), model_hash, 0, 0]`.
+            if let Some(ret) = invoke_raw(
+                eng,
+                native::CREATE_PED,
+                &[plo, phi, f32_slot(heading), job.hash, 0, 0],
+            ) && ret[0] != 0
+            {
+                if job.as_npc {
+                    invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[ret[0], ret[1]]);
+                    set_toast_bi(
+                        format!("已刷出 NPC：{}", job.label),
+                        format!("Spawned NPC: {}", job.label),
+                    );
+                } else {
+                    invoke_void(eng, native::CHANGE_PLAYER_PED, &[0, ret[0], ret[1], 0, 0, 0]);
+                    invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[ret[0], ret[1]]);
+                    set_toast_bi(
+                        format!("已切换角色模型：{}", job.label),
+                        format!("Swapped model -> {}", job.label),
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    st.pending_ped_spawn = Some(job);
+}
+
+// ---------------------------------------------------------------------------
+// Explosions & Pool Helpers
+// ---------------------------------------------------------------------------
+
+fn trigger_explosion(eng: &EngineRuntime, ped_ref: ScriptRef, pos: Vec3, explosion_type: i32) -> bool {
+    let [plo, phi] = vec3_slots(pos);
+    let exp_t = explosion_type.clamp(0, 70) as u32 as u64;
+    if ped_ref.is_valid()
+        && invoke_void(
+            eng,
+            native::ADD_OWNED_EXPLOSION,
+            &[ped_ref.lo, ped_ref.hi, plo, phi, exp_t, f32_slot(1.0), 1, 0, f32_slot(0.8)],
+        )
+    {
+        return true;
+    }
+    invoke_void(
+        eng,
+        native::ADD_EXPLOSION,
+        &[plo, phi, exp_t, f32_slot(1.0), 1, 0, f32_slot(0.8)],
+    )
 }
 
 fn find_nearest_entity(mem: &mut SafeMem, pool_ptr_addr: usize, origin: Vec3, exclude: usize, max_dist: f32) -> Option<usize> {
@@ -602,11 +1256,16 @@ fn find_nearest_entity(mem: &mut SafeMem, pool_ptr_addr: usize, origin: Vec3, ex
     best.map(|(_, e)| e)
 }
 
+// ---------------------------------------------------------------------------
+// One-Shot Command Execution
+// ---------------------------------------------------------------------------
+
 #[allow(clippy::too_many_arguments)]
 fn execute_command(
     eng: &EngineRuntime,
     mem: &mut SafeMem,
     st: &mut TickInternal,
+    toggles: &Toggles,
     ped: usize,
     ped_ref: ScriptRef,
     veh: Option<usize>,
@@ -621,31 +1280,40 @@ fn execute_command(
             if veh_ref.is_valid() {
                 invoke_void(eng, native::SET_VEHICLE_FIXED, &[veh_ref.lo, veh_ref.hi]);
             }
-            set_toast("Healed player & repaired vehicle");
+            if ped_ref.is_valid() {
+                invoke_void(eng, native::SET_PED_STAMINA_RATIO, &[ped_ref.lo, ped_ref.hi, f32_slot(1.0)]);
+            }
+            set_toast_bi("已恢复满血满甲并修复载具", "Healed player & repaired vehicle");
+        }
+        Command::RefillStamina => {
+            if ped_ref.is_valid() {
+                invoke_void(eng, native::SET_PED_STAMINA_RATIO, &[ped_ref.lo, ped_ref.hi, f32_slot(1.0)]);
+            }
+            set_toast_bi("体力已回满", "Stamina refilled");
         }
         Command::PoliceOff => {
             set_wanted_level(eng, mem, ped, 0);
-            set_toast("Wanted level cleared");
+            set_toast_bi("已清除通缉等级", "Wanted level cleared");
         }
         Command::SetWanted(lvl) => {
             if lvl > 0 {
                 invoke_void(eng, native::SET_MAX_WANTED_LEVEL, &[6]);
             }
             set_wanted_level(eng, mem, ped, lvl);
-            set_toast(format!("Wanted level -> {lvl}"));
+            set_toast_bi(format!("通缉等级已设为 {lvl} 星"), format!("Wanted level -> {lvl}"));
         }
         Command::WantedUp => {
             invoke_void(eng, native::SET_MAX_WANTED_LEVEL, &[6]);
             type CheatFn = unsafe extern "C" fn();
             let f: CheatFn = unsafe { std::mem::transmute(eng.base + eng.offs.cheat_wanted_up) };
             unsafe { f() };
-            set_toast("Wanted level +1");
+            set_toast_bi("通缉等级 +1 星", "Wanted level +1");
         }
         Command::ClearPedTasks => {
             if ped_ref.is_valid() {
                 invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[ped_ref.lo, ped_ref.hi]);
             }
-            set_toast("Cleared ped tasks");
+            set_toast_bi("已清除动作并解除卡死", "Cleared ped tasks");
         }
         Command::TeleportCoords { x, y, z, label } => {
             let target = veh.unwrap_or(ped);
@@ -659,11 +1327,14 @@ fn execute_command(
                     &[tgt_ref.lo, tgt_ref.hi, vlo, vhi, 0, 0],
                 );
             }
-            set_toast(if ok {
-                format!("Teleported -> {label} ({x:.0}, {y:.0}, {z:.0})")
+            if ok {
+                set_toast_bi(
+                    format!("已传送至：{label} ({x:.0}, {y:.0}, {z:.0})"),
+                    format!("Teleported -> {label} ({x:.0}, {y:.0}, {z:.0})"),
+                );
             } else {
-                format!("Teleport requested -> {label}")
-            });
+                set_toast_bi(format!("已发送传送请求：{label}"), format!("Teleport requested -> {label}"));
+            }
         }
         Command::TeleportForward(dist) => {
             let target = veh.unwrap_or(ped);
@@ -674,14 +1345,14 @@ fn execute_command(
                     .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
                 let dst = Vec3::new(pos.x + fwd.x * dist, pos.y + fwd.y * dist, pos.z + fwd.z * dist);
                 teleport_entity(mem, target, dst);
-                set_toast(format!("Teleported forward {dist:.0}m"));
+                set_toast_bi(format!("已向前瞬移 {dist:.0} 米"), format!("Teleported forward {dist:.0}m"));
             }
         }
         Command::TeleportUp(dz) => {
             let target = veh.unwrap_or(ped);
             if let Some(pos) = read_entity_pos(mem, target) {
                 teleport_entity(mem, target, Vec3::new(pos.x, pos.y, pos.z + dz));
-                set_toast(format!("Teleported up +{dz:.0}m"));
+                set_toast_bi(format!("已向上瞬移 +{dz:.0} 米"), format!("Teleported up +{dz:.0}m"));
             }
         }
         Command::TeleportNearestPed => {
@@ -691,9 +1362,12 @@ fn execute_command(
             {
                 let target = veh.unwrap_or(ped);
                 teleport_entity(mem, target, Vec3::new(op.x + 1.5, op.y, op.z + 0.5));
-                set_toast(format!("Teleported to nearest ped ({:.0}, {:.0})", op.x, op.y));
+                set_toast_bi(
+                    format!("已传送至最近行人 ({:.0}, {:.0})", op.x, op.y),
+                    format!("Teleported to nearest ped ({:.0}, {:.0})", op.x, op.y),
+                );
             } else {
-                set_toast("No ped found within 250m");
+                set_toast_bi("250 米内未找到其他行人", "No ped found within 250m");
             }
         }
         Command::SaveCurrentLocation => {
@@ -702,9 +1376,12 @@ fn execute_command(
                 match append_saved_location(pos.x, pos.y, pos.z, None) {
                     Ok(_) => {
                         reload_saved_locations();
-                        set_toast(format!("Saved spot ({:.1}, {:.1}, {:.1})", pos.x, pos.y, pos.z));
+                        set_toast_bi(
+                            format!("已保存当前坐标 ({:.1}, {:.1}, {:.1})", pos.x, pos.y, pos.z),
+                            format!("Saved spot ({:.1}, {:.1}, {:.1})", pos.x, pos.y, pos.z),
+                        );
                     }
-                    Err(e) => set_toast(format!("Save failed: {e}")),
+                    Err(e) => set_toast_bi(format!("保存坐标失败：{e}"), format!("Save failed: {e}")),
                 }
             }
         }
@@ -716,7 +1393,7 @@ fn execute_command(
             let f: SpawnFn = unsafe { std::mem::transmute(eng.base + eng.offs.cheat_spawn_vehicle) };
             // SAFETY: built-in GTA VI vehicle cheat spawner taking 64-bit model hash.
             unsafe { f(hash) };
-            set_toast(format!("Spawning vehicle: {label}"));
+            set_toast_bi(format!("正在刷出载具：{label}"), format!("Spawning vehicle: {label}"));
         }
         Command::WarpNearestVehicle => {
             if let Some(my_pos) = read_entity_pos(mem, ped)
@@ -724,11 +1401,15 @@ fn execute_command(
             {
                 let vref = make_script_ref(eng, near_v);
                 if ped_ref.is_valid() && vref.is_valid() {
-                    invoke_void(eng, native::SET_PED_INTO_VEHICLE, &[ped_ref.lo, ped_ref.hi, vref.lo, vref.hi, (-1i32) as u32 as u64]);
-                    set_toast("Warped into nearest vehicle");
+                    invoke_void(
+                        eng,
+                        native::SET_PED_INTO_VEHICLE,
+                        &[ped_ref.lo, ped_ref.hi, vref.lo, vref.hi, (-1i32) as u32 as u64],
+                    );
+                    set_toast_bi("已传送进入最近载具", "Warped into nearest vehicle");
                 }
             } else {
-                set_toast("No vehicle within 150m");
+                set_toast_bi("150 米内未找到可用载具", "No vehicle within 150m");
             }
         }
         Command::WarpLastVehicle => {
@@ -736,10 +1417,14 @@ fn execute_command(
                 && let Some(ret) = invoke_raw(eng, native::GET_VEHICLE_PED_IS_USING, &[ped_ref.lo, ped_ref.hi, 1])
                 && ret[0] != 0
             {
-                invoke_void(eng, native::SET_PED_INTO_VEHICLE, &[ped_ref.lo, ped_ref.hi, ret[0], ret[1], (-1i32) as u32 as u64]);
-                set_toast("Warped into last vehicle");
+                invoke_void(
+                    eng,
+                    native::SET_PED_INTO_VEHICLE,
+                    &[ped_ref.lo, ped_ref.hi, ret[0], ret[1], (-1i32) as u32 as u64],
+                );
+                set_toast_bi("已返回上一辆载具", "Warped into last vehicle");
             } else {
-                set_toast("No last vehicle recorded");
+                set_toast_bi("没有记录到上一辆载具", "No last vehicle recorded");
             }
         }
         Command::FixVehicle => {
@@ -750,9 +1435,9 @@ fn execute_command(
                 if veh_ref.is_valid() {
                     invoke_void(eng, native::SET_VEHICLE_FIXED, &[veh_ref.lo, veh_ref.hi]);
                 }
-                set_toast("Vehicle repaired");
+                set_toast_bi("载具已完全修复", "Vehicle repaired");
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::FlipVehicle => {
@@ -773,9 +1458,9 @@ fn execute_command(
                 let _ = mem.write(v + 0x64, 0.0f32);
                 let _ = mem.write(v + 0x68, 1.0f32);
                 teleport_entity(mem, v, Vec3::new(pos.x, pos.y, pos.z + 0.8));
-                set_toast("Vehicle flipped upright");
+                set_toast_bi("载具已翻正", "Vehicle flipped upright");
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::SpeedBoost(speed) => {
@@ -784,9 +1469,9 @@ fn execute_command(
                 && let Some(fwd) = read_entity_forward(mem, v)
             {
                 set_entity_velocity(eng, veh_ref, Vec3::new(fwd.x * speed, fwd.y * speed, fwd.z * speed + 0.5));
-                set_toast(format!("Boost +{speed:.0} m/s"));
+                set_toast_bi(format!("载具氮气加速 +{speed:.0} m/s"), format!("Boost +{speed:.0} m/s"));
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::VehicleJump(vz) => {
@@ -795,9 +1480,9 @@ fn execute_command(
             {
                 let fwd = read_entity_forward(mem, v).unwrap_or_default();
                 set_entity_velocity(eng, veh_ref, Vec3::new(fwd.x * 12.0, fwd.y * 12.0, vz));
-                set_toast("Vehicle jump!");
+                set_toast_bi("载具起跳！", "Vehicle jump!");
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::NextVehiclePreset => {
@@ -810,37 +1495,36 @@ fn execute_command(
                     st.preset_cursor = st.preset_cursor.wrapping_add(1);
                     invoke_void(eng, native::SET_VEHICLE_PRESET, &[veh_ref.lo, veh_ref.hi, u64::from(h)]);
                     let name = p.lookup_preset_name(h).unwrap_or("preset");
-                    set_toast(format!("Preset: {name}"));
+                    set_toast_bi(format!("已切换涂装预设：{name}"), format!("Preset: {name}"));
                 } else {
-                    set_toast("No preset list loaded");
+                    set_toast_bi("未加载预设库文件", "No preset list loaded");
                 }
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::ApplyVehiclePreset(h) => {
             if veh_ref.is_valid() {
                 invoke_void(eng, native::SET_VEHICLE_PRESET, &[veh_ref.lo, veh_ref.hi, u64::from(h)]);
-                set_toast(format!("Applied preset 0x{h:08X}"));
+                set_toast_bi(format!("已应用涂装预设 0x{h:08X}"), format!("Applied preset 0x{h:08X}"));
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::ShutAllDoors => {
             if veh_ref.is_valid() {
-                // Verified at +0x4a93040: takes (veh_ref, close_instantly: bool) and shuts all doors.
                 invoke_void(eng, native::SET_VEHICLE_DOOR_SHUT, &[veh_ref.lo, veh_ref.hi, 1]);
-                set_toast("Shut all vehicle doors");
+                set_toast_bi("已关闭所有车门", "Shut all vehicle doors");
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::BreakVehiclePart(part) => {
             if veh_ref.is_valid() {
                 invoke_void(eng, native::BREAK_VEHICLE_PART, &[veh_ref.lo, veh_ref.hi, part as u32 as u64]);
-                set_toast(format!("Detached vehicle part #{part}"));
+                set_toast_bi(format!("已拆掉第 {part} 号部件"), format!("Detached vehicle part #{part}"));
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::SpinVehicle => {
@@ -849,9 +1533,9 @@ fn execute_command(
             {
                 let fwd = read_entity_forward(mem, v).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
                 set_entity_velocity(eng, veh_ref, Vec3::new(-fwd.y * 18.0, fwd.x * 18.0, 6.0));
-                set_toast("Spin car!");
+                set_toast_bi("载具侧翻旋转！", "Spin car!");
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::LoadModShop => load_mod_shop(eng, mem, veh, veh_ref),
@@ -863,7 +1547,9 @@ fn execute_command(
                 {
                     opt.fitted = true;
                 }
-                set_toast(format!("Fitted recipe 0x{h:08X}"));
+                set_toast_bi(format!("已安装改装项 0x{h:08X}"), format!("Fitted recipe 0x{h:08X}"));
+            } else {
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::RemoveVehicleRecipe(h) => {
@@ -874,14 +1560,20 @@ fn execute_command(
                 {
                     opt.fitted = false;
                 }
-                set_toast(format!("Removed recipe 0x{h:08X}"));
+                set_toast_bi(format!("已拆除改装项 0x{h:08X}"), format!("Removed recipe 0x{h:08X}"));
+            } else {
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::MaxUpgradePerformance | Command::MaxUpgradeAll => {
             if veh_ref.is_valid() {
                 let perf_only = matches!(cmd, Command::MaxUpgradePerformance);
-                let opts = hub().snapshot.lock().map(|s| s.mod_options.clone()).unwrap_or_default();
-                let mut applied = 0usize;
+                let mut opts = hub().snapshot.lock().map(|s| s.mod_options.clone()).unwrap_or_default();
+                if opts.is_empty() {
+                    load_mod_shop(eng, mem, veh, veh_ref);
+                    opts = hub().snapshot.lock().map(|s| s.mod_options.clone()).unwrap_or_default();
+                }
+                let mut applied_hashes = Vec::new();
                 for o in &opts {
                     let lower = o.name.to_ascii_lowercase();
                     let is_perf = lower.contains("engine")
@@ -889,43 +1581,62 @@ fn execute_command(
                         || lower.contains("brake")
                         || lower.contains("trans")
                         || lower.contains("susp")
-                        || lower.contains("armor");
-                    if (!perf_only || is_perf) && applied < 24 {
+                        || lower.contains("armor")
+                        || lower.contains("exhaust");
+                    if (!perf_only || is_perf) && applied_hashes.len() < 32 {
                         invoke_void(eng, native::ADD_VEHICLE_RECIPE, &[veh_ref.lo, veh_ref.hi, u64::from(o.hash)]);
-                        applied += 1;
+                        applied_hashes.push(o.hash);
                     }
                 }
-                set_toast(format!("Applied {applied} upgrades"));
+                if let Ok(mut s) = hub().snapshot.lock() {
+                    for h in &applied_hashes {
+                        if let Some(opt) = s.mod_options.iter_mut().find(|o| o.hash == *h) {
+                            opt.fitted = true;
+                        }
+                    }
+                }
+                let n = applied_hashes.len();
+                set_toast_bi(format!("已应用 {n} 项载具改装升级"), format!("Applied {n} upgrades"));
             } else {
-                set_toast("Not in a vehicle");
+                set_toast_bi("当前不在载具内", "Not in a vehicle");
             }
         }
         Command::SetClockHour(hour) => {
             let h = hour.rem_euclid(24) as u64;
             invoke_void(eng, native::SET_CLOCK_TIME, &[h, 0, 0, 0]);
             crate::state::mutate_toggles(|t| t.freeze_hour = h as i32);
-            set_toast(format!("Clock -> {h:02}:00"));
+            set_toast_bi(format!("游戏时间已设为 {h:02}:00"), format!("Clock -> {h:02}:00"));
         }
         Command::SetWeatherHash { hash, label } => {
             invoke_void(eng, native::SET_WEATHER_NOW, &[u64::from(hash)]);
-            set_toast(format!("Weather -> {label}"));
+            set_toast_bi(format!("天气已切换：{label}"), format!("Weather -> {label}"));
         }
         Command::NextWeather => {
             type CycleFn = unsafe extern "C" fn();
             let f: CycleFn = unsafe { std::mem::transmute(eng.base + eng.offs.weather_cycle) };
             unsafe { f() };
-            set_toast("Next weather");
+            set_toast_bi("已切换下一种天气", "Next weather");
         }
         Command::RefreshWeathers => {
             refresh_weathers(eng, mem);
-            set_toast("Refreshed weather list");
+            set_toast_bi("已刷新实时天气列表", "Refreshed weather list");
         }
         Command::GiveItem { hash, count, label } => {
             let n = count.clamp(1, 50);
+            let mut ok = 0u32;
             for _ in 0..n {
-                give_item_once(eng, ped, hash);
+                if give_item_with_gate(eng, mem, ped, hash) != 0 {
+                    ok += 1;
+                }
             }
-            set_toast(format!("Gave {label} x{n}"));
+            if ok > 0 {
+                set_toast_bi(format!("已发放 {label} x{ok}"), format!("Gave {label} x{ok}"));
+            } else {
+                set_toast_bi(
+                    format!("发放失败：{label}（该物品可能未注册或受剧情锁定）"),
+                    format!("Give failed: {label} (unregistered or locked)"),
+                );
+            }
         }
         Command::RefreshCash => {
             let (hand, total) = read_cash(eng);
@@ -933,21 +1644,40 @@ fn execute_command(
                 s.cash_hand = hand;
                 s.cash_total = total;
             }
-            set_toast(format!("Cash: ${hand} (Total ${total})"));
+            set_toast_bi(
+                format!("当前现金：${hand}（总资产 ${total}）"),
+                format!("Cash: ${hand} (Total ${total})"),
+            );
         }
-        Command::AddCash(amount) => {
-            let ok = give_cash_amount(eng, mem, ped, amount);
-            let (hand, total) = read_cash(eng);
-            if let Ok(mut s) = hub().snapshot.lock() {
-                s.cash_hand = hand;
-                s.cash_total = total;
-            }
-            if ok {
-                set_toast(format!("Added +${amount} -> Hand ${hand}"));
-            } else {
-                set_toast("Cash add failed: ped inventory unavailable");
+        Command::FillWallet => {
+            let (hand, _) = read_cash(eng);
+            let target = hand.max(id::CASH_WALLET_CAP);
+            match set_hand_cash_exact(eng, mem, ped, target) {
+                Ok((before, after, total)) => set_toast_bi(
+                    format!("钱包已补满：${before} -> ${after}（总资产 ${total}）"),
+                    format!("Wallet filled: ${before} -> ${after} (Total ${total})"),
+                ),
+                Err((zh, en)) => set_toast_bi(zh, en),
             }
         }
+        Command::AddCash(delta) => {
+            let (hand, _) = read_cash(eng);
+            let target = hand.saturating_add(delta).clamp(0, 999_999_999);
+            match set_hand_cash_exact(eng, mem, ped, target) {
+                Ok((before, after, total)) => set_toast_bi(
+                    format!("现金已增加：${before} -> ${after}（总资产 ${total}）"),
+                    format!("Cash updated: ${before} -> ${after} (Total ${total})"),
+                ),
+                Err((zh, en)) => set_toast_bi(zh, en),
+            }
+        }
+        Command::SetCash(amount) => match set_hand_cash_exact(eng, mem, ped, amount) {
+            Ok((before, after, total)) => set_toast_bi(
+                format!("现金已设为：${before} -> ${after}（总资产 ${total}）"),
+                format!("Cash set: ${before} -> ${after} (Total ${total})"),
+            ),
+            Err((zh, en)) => set_toast_bi(zh, en),
+        },
         Command::SwapNearestPed => {
             if let Some(my_pos) = read_entity_pos(mem, ped)
                 && let Some(other) = find_nearest_entity(mem, eng.base + eng.offs.ped_pool, my_pos, ped, 150.0)
@@ -956,49 +1686,114 @@ fn execute_command(
                 if oref.is_valid() {
                     invoke_void(eng, native::CHANGE_PLAYER_PED, &[0, oref.lo, oref.hi, 0, 0, 0]);
                     invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[oref.lo, oref.hi]);
-                    set_toast("Swapped to nearest ped");
+                    set_toast_bi("已接管最近行人角色", "Swapped to nearest ped");
                 }
             } else {
-                set_toast("No ped nearby to swap");
+                set_toast_bi("150 米内未找到可接管的行人", "No ped nearby to swap");
             }
         }
         Command::SwapModelHash { hash, label } => {
             invoke_void(eng, native::REQUEST_MODEL, &[hash]);
-            // First check if a ped with this archetype hash is already active in the ped pool.
-            let peds = collect_pool_entities(mem, eng.base + eng.offs.ped_pool, 256);
-            let mut switched = false;
-            for other in peds {
-                if other == ped {
-                    continue;
-                }
-                if let Some(arch) = mem.read::<usize>(other + 0x20)
-                    && arch >= 0x10000
-                    && let Some(mh) = mem.read::<u64>(arch + 0x18)
-                    && mh == hash
-                {
-                    let oref = make_script_ref(eng, other);
-                    if oref.is_valid() {
-                        invoke_void(eng, native::CHANGE_PLAYER_PED, &[0, oref.lo, oref.hi, 0, 0, 0]);
-                        invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[oref.lo, oref.hi]);
-                        switched = true;
-                        break;
-                    }
-                }
-            }
-            set_toast(if switched {
-                format!("Model switched -> {label}")
-            } else {
-                format!("Streamed {label} (no live ped of model nearby)")
+            // Attempt immediate spawn via CREATE_PED if the model is already resident; otherwise queue async retries.
+            st.pending_ped_spawn = Some(PendingPedSpawn {
+                hash,
+                label: label.clone(),
+                as_npc: toggles.spawn_as_npc,
+                ticks_left: 180,
             });
+            if toggles.spawn_as_npc {
+                set_toast_bi(format!("正在加载并刷出 NPC：{label}..."), format!("Streaming & spawning NPC: {label}..."));
+            } else {
+                set_toast_bi(format!("正在加载并切换模型：{label}..."), format!("Streaming & swapping model: {label}..."));
+            }
+            poll_pending_ped_spawn(eng, mem, st, ped);
         }
-        Command::ReadMyPieces => read_wardrobe_pieces(eng, mem, ped, "Me"),
+        Command::SpawnCloneOfMe => {
+            if let Some(arch) = mem.read::<usize>(ped + 0x20)
+                && arch >= 0x10000
+                && let Some(my_hash) = mem.read::<u64>(arch + 0x18)
+                && my_hash != 0
+            {
+                invoke_void(eng, native::REQUEST_MODEL, &[my_hash]);
+                st.pending_ped_spawn = Some(PendingPedSpawn {
+                    hash: my_hash,
+                    label: "自己分身 / Clone".to_string(),
+                    as_npc: true,
+                    ticks_left: 120,
+                });
+                set_toast_bi("正在刷出自己的分身...", "Spawning clone of player...");
+                poll_pending_ped_spawn(eng, mem, st, ped);
+            } else {
+                set_toast_bi("无法读取当前角色模型哈希", "Could not read current player model hash");
+            }
+        }
+        Command::StripMe => {
+            start_appearance_job(
+                eng,
+                mem,
+                st,
+                ped,
+                false,
+                0,
+                None,
+                "脱光自己（仅保留身体/头/头发）".to_string(),
+                "Strip me (body/head/hair only)".to_string(),
+            );
+        }
+        Command::StripNearestPed => {
+            if let Some(my_pos) = read_entity_pos(mem, ped)
+                && let Some(other) = find_nearest_entity(mem, eng.base + eng.offs.ped_pool, my_pos, ped, 50.0)
+            {
+                start_appearance_job(
+                    eng,
+                    mem,
+                    st,
+                    other,
+                    true,
+                    0,
+                    None,
+                    "脱光最近行人".to_string(),
+                    "Strip nearest ped".to_string(),
+                );
+            } else {
+                set_toast_bi("50 米内未找到其他行人", "No ped within 50m");
+            }
+        }
+        Command::ReadMyPieces => read_wardrobe_pieces(eng, mem, ped, false),
         Command::ReadNearestPieces => {
             if let Some(my_pos) = read_entity_pos(mem, ped)
                 && let Some(other) = find_nearest_entity(mem, eng.base + eng.offs.ped_pool, my_pos, ped, 100.0)
             {
-                read_wardrobe_pieces(eng, mem, other, "Nearest Ped");
+                read_wardrobe_pieces(eng, mem, other, true);
             } else {
-                set_toast("No ped nearby");
+                set_toast_bi("100 米内未找到其他行人", "No ped nearby");
+            }
+        }
+        Command::RemoveWardrobeCategory { cat_hash, for_nearest, label } => {
+            if cat_hash == 0 {
+                set_toast_bi("该部件没有有效类别哈希", "Invalid piece category hash");
+                return;
+            }
+            let target = if for_nearest {
+                read_entity_pos(mem, ped)
+                    .and_then(|pos| find_nearest_entity(mem, eng.base + eng.offs.ped_pool, pos, ped, 100.0))
+            } else {
+                Some(ped)
+            };
+            if let Some(tped) = target {
+                start_appearance_job(
+                    eng,
+                    mem,
+                    st,
+                    tped,
+                    for_nearest,
+                    2,
+                    Some(cat_hash),
+                    format!("脱除单件：{label}"),
+                    format!("Remove piece: {label}"),
+                );
+            } else {
+                set_toast_bi("100 米内未找到目标行人", "Target ped no longer nearby");
             }
         }
         Command::ExplodeAhead(dist) => {
@@ -1007,37 +1802,16 @@ fn execute_command(
                     .map(|(_, f)| f)
                     .or_else(|| read_entity_forward(mem, ped))
                     .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-                let blast = Vec3::new(pos.x + fwd.x * dist, pos.y + fwd.y * dist, pos.z + 1.0);
-                // Impulse shockwave on all nearby vehicles & peds within 18m of blast center.
-                let mut hit = 0usize;
-                for v in collect_pool_entities(mem, eng.base + eng.offs.veh_pool, 128) {
-                    if Some(v) == veh {
-                        continue;
-                    }
-                    if let Some(vp) = read_entity_pos(mem, v)
-                        && vp.dist(blast) < 18.0
-                    {
-                        let r = make_script_ref(eng, v);
-                        let dx = vp.x - blast.x;
-                        let dy = vp.y - blast.y;
-                        let inv = 1.0 / (dx * dx + dy * dy + 0.5).sqrt();
-                        set_entity_velocity(eng, r, Vec3::new(dx * inv * 28.0, dy * inv * 28.0, 16.0));
-                        hit += 1;
-                    }
+                let blast = Vec3::new(pos.x + fwd.x * dist, pos.y + fwd.y * dist, pos.z + 0.5);
+                let ok = trigger_explosion(eng, ped_ref, blast, toggles.explosion_type);
+                if ok {
+                    set_toast_bi(
+                        format!("前方 {dist:.0} 米引爆成功（类型 #{}）", toggles.explosion_type),
+                        format!("Exploded {dist:.0}m ahead (type #{})", toggles.explosion_type),
+                    );
+                } else {
+                    set_toast_bi("爆炸触发失败", "Explosion native failed");
                 }
-                for p_ent in collect_pool_entities(mem, eng.base + eng.offs.ped_pool, 128) {
-                    if p_ent == ped {
-                        continue;
-                    }
-                    if let Some(pp) = read_entity_pos(mem, p_ent)
-                        && pp.dist(blast) < 18.0
-                    {
-                        let r = make_script_ref(eng, p_ent);
-                        set_entity_velocity(eng, r, Vec3::new((pp.x - blast.x) * 4.0, (pp.y - blast.y) * 4.0, 18.0));
-                        hit += 1;
-                    }
-                }
-                set_toast(format!("Blast {dist:.0}m ahead ({hit} entities launched)"));
             }
         }
         Command::ExplodeAllVehicles => {
@@ -1046,37 +1820,49 @@ fn execute_command(
                 if Some(v) == veh {
                     continue;
                 }
-                let r = make_script_ref(eng, v);
-                if r.is_valid() {
-                    for part in 0..4u64 {
-                        invoke_void(eng, native::BREAK_VEHICLE_PART, &[r.lo, r.hi, part]);
+                if let Some(vp) = read_entity_pos(mem, v) {
+                    if count < 24 {
+                        trigger_explosion(eng, ped_ref, vp, toggles.explosion_type);
                     }
-                    set_entity_velocity(eng, r, Vec3::new(0.0, 0.0, 22.0));
+                    let r = make_script_ref(eng, v);
+                    if r.is_valid() {
+                        invoke_void(eng, native::BREAK_VEHICLE_PART, &[r.lo, r.hi, 0]);
+                    }
                     count += 1;
                 }
             }
-            set_toast(format!("Blasted {count} vehicles"));
+            set_toast_bi(format!("已引爆周围 {count} 辆载具"), format!("Exploded {count} vehicles"));
         }
         Command::KillAllPeds => {
             let mut count = 0usize;
+            type GetHealthCompFn = unsafe extern "C" fn(u32) -> usize;
+            type SetHealthFn = unsafe extern "C" fn(usize, f32, u32);
+            let get_hc: GetHealthCompFn = unsafe { std::mem::transmute(eng.base + eng.offs.get_ped_health_comp) };
+            let set_hp: SetHealthFn = unsafe { std::mem::transmute(eng.base + eng.offs.set_ped_health) };
             for p_ent in collect_pool_entities(mem, eng.base + eng.offs.ped_pool, 128) {
                 if p_ent == ped {
                     continue;
                 }
+                if let Some(h) = read_entity_handle(mem, p_ent) {
+                    let hc = unsafe { get_hc(h) };
+                    if hc >= 0x10000 {
+                        // SAFETY: verified Xbox `set_ped_health (+0x1971180)(health_comp, 0.0, 0)`.
+                        unsafe { set_hp(hc, 0.0, 0) };
+                    }
+                }
                 let r = make_script_ref(eng, p_ent);
                 if r.is_valid() {
                     invoke_void(eng, native::CLEAR_PED_TASKS_IMMEDIATELY, &[r.lo, r.hi]);
-                    set_entity_velocity(eng, r, Vec3::new(0.0, 0.0, -45.0));
-                    count += 1;
                 }
+                count += 1;
             }
-            set_toast(format!("Cleared {count} nearby peds"));
+            set_toast_bi(format!("已击倒周围 {count} 名行人"), format!("Killed {count} nearby peds"));
         }
         Command::DeleteNearbyVehicles(radius) => {
             if let Some(my_pos) = read_entity_pos(mem, ped) {
                 let mut removed = 0usize;
-                type DelVehFn = unsafe extern "C" fn(usize, u8);
-                let del: DelVehFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_vehicle) };
+                type DelEntFn = unsafe extern "C" fn(usize, u8);
+                let del: DelEntFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_entity) };
                 for v in collect_pool_entities(mem, eng.base + eng.offs.veh_pool, 128) {
                     if Some(v) == veh {
                         continue;
@@ -1088,14 +1874,40 @@ fn execute_command(
                         removed += 1;
                     }
                 }
-                set_toast(format!("Deleted {removed} vehicles within {radius:.0}m"));
+                set_toast_bi(
+                    format!("已删除 {radius:.0} 米内 {removed} 辆载具"),
+                    format!("Deleted {removed} vehicles within {radius:.0}m"),
+                );
+            }
+        }
+        Command::DeleteNearbyPeds(radius) => {
+            if let Some(my_pos) = read_entity_pos(mem, ped) {
+                let mut removed = 0usize;
+                type DelEntFn = unsafe extern "C" fn(usize, u8);
+                let del: DelEntFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_entity) };
+                for p_ent in collect_pool_entities(mem, eng.base + eng.offs.ped_pool, 128) {
+                    if p_ent == ped {
+                        continue;
+                    }
+                    if let Some(pp) = read_entity_pos(mem, p_ent)
+                        && pp.dist(my_pos) <= radius
+                    {
+                        unsafe { del(p_ent, 0) };
+                        removed += 1;
+                    }
+                }
+                set_toast_bi(
+                    format!("已删除 {radius:.0} 米内 {removed} 名行人"),
+                    format!("Deleted {removed} peds within {radius:.0}m"),
+                );
             }
         }
         Command::ClearArea(radius) => {
             if let Some(my_pos) = read_entity_pos(mem, ped) {
                 let mut v_del = 0usize;
-                type DelVehFn = unsafe extern "C" fn(usize, u8);
-                let del: DelVehFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_vehicle) };
+                let mut p_del = 0usize;
+                type DelEntFn = unsafe extern "C" fn(usize, u8);
+                let del: DelEntFn = unsafe { std::mem::transmute(eng.base + eng.offs.delete_entity) };
                 for v in collect_pool_entities(mem, eng.base + eng.offs.veh_pool, 128) {
                     if Some(v) == veh {
                         continue;
@@ -1107,7 +1919,6 @@ fn execute_command(
                         v_del += 1;
                     }
                 }
-                let mut p_clr = 0usize;
                 for p_ent in collect_pool_entities(mem, eng.base + eng.offs.ped_pool, 128) {
                     if p_ent == ped {
                         continue;
@@ -1115,11 +1926,14 @@ fn execute_command(
                     if let Some(pp) = read_entity_pos(mem, p_ent)
                         && pp.dist(my_pos) <= radius
                     {
-                        teleport_entity(mem, p_ent, Vec3::new(pp.x, pp.y, pp.z - 250.0));
-                        p_clr += 1;
+                        unsafe { del(p_ent, 0) };
+                        p_del += 1;
                     }
                 }
-                set_toast(format!("Cleared area: {v_del} vehs, {p_clr} peds"));
+                set_toast_bi(
+                    format!("已清空 {radius:.0} 米区域：{v_del} 辆载具 / {p_del} 名行人"),
+                    format!("Cleared area: {v_del} vehs, {p_del} peds"),
+                );
             }
         }
         Command::PedCannon => {
@@ -1132,13 +1946,17 @@ fn execute_command(
                     .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
                 let r = make_script_ref(eng, other);
                 set_entity_velocity(eng, r, Vec3::new(fwd.x * 45.0, fwd.y * 45.0, 14.0));
-                set_toast("Ped cannon!");
+                set_toast_bi("行人加农炮发射！", "Ped cannon!");
             } else {
-                set_toast("No ped within 60m");
+                set_toast_bi("60 米内未找到行人", "No ped within 60m");
             }
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Continuous Per-Tick Toggles
+// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 fn apply_toggles(
@@ -1152,7 +1970,7 @@ fn apply_toggles(
     veh_ref: ScriptRef,
     dt: f32,
 ) {
-    // God mode + auto-revive.
+    // God mode + auto-revive (cleanly turn OFF when disabled).
     if t.god_mode && ped_ref.is_valid() {
         invoke_void(eng, native::SET_PLAYER_INVINCIBLE, &[ped_ref.lo, ped_ref.hi, 1]);
         invoke_void(eng, native::SET_ENTITY_INVINCIBLE, &[ped_ref.lo, ped_ref.hi, 1]);
@@ -1171,11 +1989,25 @@ fn apply_toggles(
                 }
             }
         }
+        st.last_god_mode = true;
+    } else if st.last_god_mode && ped_ref.is_valid() {
+        invoke_void(eng, native::SET_PLAYER_INVINCIBLE, &[ped_ref.lo, ped_ref.hi, 0]);
+        invoke_void(eng, native::SET_ENTITY_INVINCIBLE, &[ped_ref.lo, ped_ref.hi, 0]);
+        st.last_god_mode = false;
     }
 
-    // Vehicle god mode.
+    // Vehicle god mode (cleanly turn OFF when disabled).
     if t.veh_god_mode && veh_ref.is_valid() {
         invoke_void(eng, native::SET_ENTITY_INVINCIBLE, &[veh_ref.lo, veh_ref.hi, 1]);
+        st.last_veh_god_mode = true;
+        st.last_veh_god_ref = veh_ref;
+    } else if st.last_veh_god_mode {
+        let target_ref = if veh_ref.is_valid() { veh_ref } else { st.last_veh_god_ref };
+        if target_ref.is_valid() {
+            invoke_void(eng, native::SET_ENTITY_INVINCIBLE, &[target_ref.lo, target_ref.hi, 0]);
+        }
+        st.last_veh_god_mode = false;
+        st.last_veh_god_ref = ScriptRef::default();
     }
 
     // Infinite stamina.
@@ -1183,7 +2015,7 @@ fn apply_toggles(
         invoke_void(eng, native::SET_PED_STAMINA_RATIO, &[ped_ref.lo, ped_ref.hi, f32_slot(1.0)]);
     }
 
-    // Super run speed multiplier (edge-applied when changed or active).
+    // Super run speed multiplier.
     if ped_ref.is_valid() && ((t.sprint_mult - 1.0).abs() > 0.01 || (st.last_sprint_mult - t.sprint_mult).abs() > 0.01) {
         invoke_void(eng, native::SET_RUN_SPRINT_MULT, &[ped_ref.lo, ped_ref.hi, f32_slot(t.sprint_mult)]);
         st.last_sprint_mult = t.sprint_mult;
@@ -1218,18 +2050,20 @@ fn apply_toggles(
         invoke_void(eng, native::SET_CLOCK_TIME, &[t.freeze_hour.rem_euclid(24) as u64, 0, 0, 0]);
     }
 
-    // Ped & vehicle densities (only override when user adjusted from 1.0).
-    if (t.ped_density - 1.0).abs() > 0.01 {
+    // Ped & vehicle densities (including clean reset back to 1.0!).
+    if (t.ped_density - 1.0).abs() > 0.01 || (st.last_ped_density - t.ped_density).abs() > 0.01 {
         let s = f32_slot(t.ped_density);
         invoke_void(eng, native::SET_PED_DENSITY_1, &[s]);
         invoke_void(eng, native::SET_PED_DENSITY_2, &[s]);
         invoke_void(eng, native::SET_PED_DENSITY_3, &[s]);
+        st.last_ped_density = t.ped_density;
     }
-    if (t.veh_density - 1.0).abs() > 0.01 {
+    if (t.veh_density - 1.0).abs() > 0.01 || (st.last_veh_density - t.veh_density).abs() > 0.01 {
         let s = f32_slot(t.veh_density);
         invoke_void(eng, native::SET_VEH_DENSITY_1, &[s]);
         invoke_void(eng, native::SET_VEH_DENSITY_2, &[s]);
         invoke_void(eng, native::SET_VEH_DENSITY_3, &[s]);
+        st.last_veh_density = t.veh_density;
     }
 
     // No-Clip fly mode (camera-relative WASD/LeftStick + Space/R2 up + Ctrl/L2 down + Shift/L3 fast).
@@ -1243,11 +2077,10 @@ fn apply_toggles(
         if !is_menu_open()
             && let Some(pos) = read_entity_pos(mem, target)
         {
-            let (right, fwd) = read_cam_basis(mem, eng.base + eng.offs.cam_mgr)
-                .unwrap_or_else(|| {
-                    let f = read_entity_forward(mem, target).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-                    (Vec3::new(f.y, -f.x, 0.0), f)
-                });
+            let (right, fwd) = read_cam_basis(mem, eng.base + eng.offs.cam_mgr).unwrap_or_else(|| {
+                let f = read_entity_forward(mem, target).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+                (Vec3::new(f.y, -f.x, 0.0), f)
+            });
             let (mut mx, mut my, mut mz, mut fast) = (0.0f32, 0.0f32, 0.0f32, false);
             #[cfg(windows)]
             {
@@ -1341,28 +2174,25 @@ fn apply_toggles(
                 && pp.dist(center) < 50.0
             {
                 let r = make_script_ref(eng, p_ent);
-                set_entity_velocity(eng, r, Vec3::new((center.x - pp.x) * 1.8, (center.y - pp.y) * 1.8, (center.z - pp.z) * 1.8 + 2.5));
+                set_entity_velocity(
+                    eng,
+                    r,
+                    Vec3::new((center.x - pp.x) * 1.8, (center.y - pp.y) * 1.8, (center.z - pp.z) * 1.8 + 2.5),
+                );
             }
         }
     }
 
-    // Meteor Shower: periodically slam nearby vehicles & peds from above.
+    // Meteor Shower: periodically trigger real fiery explosions at safe random rings (16-48m) around the player.
     if t.meteor_shower {
         if st.meteor_cooldown == 0 {
-            st.meteor_cooldown = 35;
+            st.meteor_cooldown = 28;
             if let Some(pos) = read_entity_pos(mem, target) {
-                for v in collect_pool_entities(mem, eng.base + eng.offs.veh_pool, 32) {
-                    if Some(v) == veh {
-                        continue;
-                    }
-                    if let Some(vp) = read_entity_pos(mem, v)
-                        && vp.dist(pos) < 80.0
-                    {
-                        let r = make_script_ref(eng, v);
-                        set_entity_velocity(eng, r, Vec3::new(0.0, 0.0, 24.0));
-                        break;
-                    }
-                }
+                st.meteor_rng = st.meteor_rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let angle = ((st.meteor_rng & 0xffff) as f32 / 65536.0) * std::f32::consts::TAU;
+                let radius = 16.0 + (((st.meteor_rng >> 16) & 0xff) as f32 / 255.0) * 32.0;
+                let impact = Vec3::new(pos.x + angle.cos() * radius, pos.y + angle.sin() * radius, pos.z + 0.5);
+                trigger_explosion(eng, ped_ref, impact, t.explosion_type);
             }
         } else {
             st.meteor_cooldown -= 1;

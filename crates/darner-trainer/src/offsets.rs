@@ -32,6 +32,7 @@ pub struct BuildOffsets {
     pub resolve_veh_handle: usize,
     pub get_ped_vehicle_by_handle: usize,
     pub get_ped_health_comp: usize,
+    pub set_ped_health: usize,
     pub get_physics_comp: usize,
     pub set_velocity_fn: usize,
     pub get_veh_look_comp: usize,
@@ -40,13 +41,22 @@ pub struct BuildOffsets {
     pub heal_ped: usize,
     pub heal_ped_aux: usize,
 
+    // Ped appearance / wardrobe pipeline.
+    pub appearance_new_req: usize,
+    pub appearance_lookup_slot: usize,
+    pub appearance_capture_ped: usize,
+    pub appearance_remove_cat: usize,
+    pub appearance_build: usize,
+    pub appearance_apply: usize,
+    pub appearance_release: usize,
+
     // Built-in cheat & vehicle helpers.
     pub cheat_heal_repair: usize,
     pub cheat_wanted_up: usize,
     pub cheat_spawn_vehicle: usize,
     pub cheat_last_veh_handle: usize,
     pub fix_vehicle: usize,
-    pub delete_vehicle: usize,
+    pub delete_entity: usize,
 
     // Wanted & PlayerInfo helpers.
     pub get_player_info: usize,
@@ -68,13 +78,16 @@ pub struct BuildOffsets {
     pub archetype_lookup: usize,
     pub stream_request: usize,
 
-    // Mod-shop databases.
+    // Mod-shop databases & helpers.
     pub look_set_db: usize,
+    pub veh_look_set_db: usize,
+    pub expand_look_set: usize,
+    pub rage_free: usize,
     pub recipe_db: usize,
     pub veh_recipe_db: usize,
     pub veh_preset_db: usize,
 
-    // Inventory & cash helpers.
+    // Inventory, cash & transaction gate helpers.
     pub inv_catalogue_mgr: usize,
     pub item_def_lookup: usize,
     pub get_ped_inv: usize,
@@ -82,6 +95,7 @@ pub struct BuildOffsets {
     pub get_cash_hand: usize,
     pub get_cash_total: usize,
     pub give_item_core: usize,
+    pub tx_gate: usize,
 
     // Explosion queue.
     pub explosion_add: usize,
@@ -113,20 +127,29 @@ pub const XBOX_SERIES_MASTER: BuildOffsets = BuildOffsets {
     resolve_veh_handle: 0x4dd_0bd0,
     get_ped_vehicle_by_handle: 0x9e_be80,
     get_ped_health_comp: 0x50d_be50,
+    set_ped_health: 0x197_1180,
     get_physics_comp: 0x50b_b780,
     set_velocity_fn: 0x16f_f9f0,
     get_veh_look_comp: 0x4e6_8150,
-    get_ped_comp7: 0x4fa_1020,
+    get_ped_comp7: 0x50a_16e0,
     is_ped_dead: 0x4e3_fa30,
     heal_ped: 0x2b8_3c90,
     heal_ped_aux: 0xc6_5570,
+
+    appearance_new_req: 0x1ad_8d40,
+    appearance_lookup_slot: 0x277_2490,
+    appearance_capture_ped: 0x1ad_8e10,
+    appearance_remove_cat: 0x1ad_8ab0,
+    appearance_build: 0x279_93d0,
+    appearance_apply: 0x277_82f0,
+    appearance_release: 0x277_24c0,
 
     cheat_heal_repair: 0x301_19e0,
     cheat_wanted_up: 0x301_1bc0,
     cheat_spawn_vehicle: 0x301_1d30,
     cheat_last_veh_handle: 0x6a9_3230,
     fix_vehicle: 0x1d1_b1c0,
-    delete_vehicle: 0x9e_a7e0,
+    delete_entity: 0x9e_a7e0,
 
     get_player_info: 0x20a_0320,
     set_wanted_level: 0x236_7480,
@@ -146,6 +169,9 @@ pub const XBOX_SERIES_MASTER: BuildOffsets = BuildOffsets {
     stream_request: 0x16f_7450,
 
     look_set_db: 0x856_81b0,
+    veh_look_set_db: 0xa92_2f20,
+    expand_look_set: 0x32e_c820,
+    rage_free: 0x4d9_c130,
     recipe_db: 0xab8_3ec0,
     veh_recipe_db: 0xab8_3eb8,
     veh_preset_db: 0xa92_2f18,
@@ -157,6 +183,7 @@ pub const XBOX_SERIES_MASTER: BuildOffsets = BuildOffsets {
     get_cash_hand: 0xb7_c9e0,
     get_cash_total: 0xb7_ca30,
     give_item_core: 0x4d_d290,
+    tx_gate: 0xabb_6920,
 
     explosion_add: 0xfd_82c0,
     explosion_queue_base: 0xa21_b760,
@@ -213,20 +240,30 @@ pub mod native {
     pub const SET_WEATHER_NOW: u64 = 0xdf6b_189f_ebc2_f881;
 
     pub const REQUEST_MODEL: u64 = 0x9db9_03cf_05d7_01c5;
+    pub const CREATE_PED: u64 = 0xb6c9_bc96_1ebc_05dd;
     pub const CHANGE_PLAYER_PED: u64 = 0x0ab7_68c9_0340_657c;
     pub const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x8a09_47b3_918c_d635;
+
+    pub const ADD_OWNED_EXPLOSION: u64 = 0x9b2b_2fe9_27b5_6e85;
+    pub const ADD_EXPLOSION: u64 = 0xc598_5661_ac45_da60;
 
     pub const GET_GAMEPLAY_CAM_COORD: u64 = 0xf467_a691_a6ac_dfdf;
 }
 
-/// Small numeric interop constants for inventory, currency, and appearance.
+/// Small numeric interop constants for inventory, currency, appearance, and quick characters.
 pub mod id {
     pub const CASH_ITEM: u32 = 0x7c40_7083;
     pub const CASH_LOC_HAND: u32 = 0x96f2_de61;
     pub const CASH_LOC_STASH: u32 = 0x0606_76cb;
+    pub const CASH_WALLET_CAP: i64 = 20_000;
     pub const TXN_GIVE_ITEM: u32 = 0x0665_32dd;
+    pub const INV_OWNER_MAIN: u32 = 0xc000_0001;
     pub const CAT_HEAD: u32 = 0x378a_d10c;
     pub const ENTITY_TYPE_VEH: u8 = 2;
     pub const ENTITY_TYPE_PED: u8 = 3;
     pub const ENTITY_TYPE_OBJ: u8 = 4;
+
+    pub const PED_LUCIA: u64 = 0x6b13_b6b4_3f95_9856;
+    pub const PED_JASON: u64 = 0xfbf1_dae4_1545_b75d;
+    pub const PED_MANDY: u64 = 0x9546_0bfd_b390_7738;
 }

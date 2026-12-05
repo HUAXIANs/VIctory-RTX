@@ -1,26 +1,21 @@
-<p align="center"><img src="docs/darner-logo.png" alt="VIctory-RTX v4.2.0" width="260"></p>
+<p align="center"><img src="docs/darner-logo.png" alt="VIctory-RTX v4.2.1" width="260"></p>
 
-# VIctory-RTX v4.2.0 (Darner 12.05 + RTX 5070 Ti + Native PC Americas Trainer)
+# VIctory-RTX v4.2.1 (Darner 12.05 + RTX 5070 Ti + Full Native PC Americas Trainer)
 
-> **[中文文档 (README.zh-CN.md)](README.zh-CN.md)** · **[Latest Release (`v4.2.0`)](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)**
+> **[中文文档 (README.zh-CN.md)](README.zh-CN.md)** · **[Latest Release (`v4.2.1`)](https://github.com/HUAXIANs/VIctory-RTX/releases/latest)**
 >
-> **VIctory-RTX v4.2.0** integrates a complete, native PC port of the **Americas Mod Menu & Trainer** directly into `darner.exe` (zero external injector, zero console homebrew loader) alongside all `v4.1.4` **DXR 1.1 Hardware RT + 1440p HDR + DLSS Balanced + 4x Blackwell MFG** stability and VRAM breakthroughs:
-> - **Native PC Americas Mod Menu & Trainer (`v4.2.0`, `crates/darner-trainer` + `crates/darner-gpu` + `crates/darner-hle`):**
->   - **Hotkeys:** press **`F4`** (keyboard) or **`R3 + D-Pad Right`** (gamepad) anytime in-game; navigate with Arrow keys / D-Pad, `Enter` / `A`, `Backspace` / `Esc` / `B`, mouse click/wheel, **`/`** or **`Tab`** for live search & custom name/hex input, and **`L`** to toggle **中文 / English** live. Disable anytime with `DARNER_TRAINER=0`.
->   - **Translucent Native D3D12 Overlay:** renders cleanly in both SDR and HDR PQ with live telemetry (`XYZ` coordinates, wanted stars, hand/total cash, active ped/vehicle pool counts) and toast feedback while automatically capturing menu navigation input without leaking to the game.
->   - **All 11 Categories Ported to Xbox Series `v1.0.2.1` (6,804 dynamically resolved RAGE 9 script natives + verified engine hooks):**
->     1. **Player:** God Mode, Auto-Revive, Heal + Repair, Camera-relative No-Clip Fly (WASD/Left Stick + Space/RT up + Ctrl/LT down + Shift/L3 boost) with adjustable speed, Super Jump, Infinite Stamina, Super Run multiplier, Never Wanted, Police Off, Set Wanted Level (`0–6`), Wanted `+1`, Invisibility, Clear Ped Tasks.
->     2. **Vehicle:** Spawn Vehicle by name or 64-bit hash (with optional auto-warp inside), Vehicle God Mode, Warp Nearest / Last Car, Instant Repair, Flip Upright, Speed & Turbo Boost, Vehicle Jump, Cycle Presets, Shut All Doors, Detach Part, Spin Car.
->     3. **Mod Shop:** Live `LookSetDB` / `RecipeDB` inspection for the current vehicle, per-recipe fit/remove toggles, Max Upgrade (Performance / All).
->     4. **Teleport:** Categorized landmarks & global live search, Teleport Forward (`5m` / `25m`), Up (`+50m`), Nearest Ped, and persistent custom spots in `%LOCALAPPDATA%\darner\locations.txt`.
->     5. **World:** Set Clock Hour (`0–23`), Freeze Time, Live Engine Weather Table browser & Next Weather cycle, Time Scale (`0.1x–2.0x`), Ped & Vehicle Density multipliers.
->     6. **Weapons & Items:** Give weapons/items by name or 32-bit JOAAT hash with search and count stepper.
->     7. **Model Swap:** Swap into nearest live ped or stream & switch by model name/hash.
->     8. **Wardrobe:** Inspect active appearance pieces on player or nearest ped.
->     9. **Money:** Live hand/total cash readout + atomic exact-amount cash additions (`+$1,000` to `+$1,000,000`).
->     10. **Fun & Chaos:** Blast Ahead, Blast All Vehicles, Clear Nearby Peds, Delete Nearby Vehicles, Clear Area, Ped Cannon, Black Hole, Meteor Shower.
->     11. **Language & Credits:** Instant bilingual switch (`中文 / English`), preset reload, and attribution to **XeMo** (original Americas PS5 Menu) & **James Reborn** (tester).
->   - **Zero Game Assets in Repo (`docs/asset-policy.md`):** all engine discovery happens dynamically at runtime; optional user-generated preset lists can be placed outside the repo at `%LOCALAPPDATA%\darner\americas_presets.json`.
+> **VIctory-RTX v4.2.1** upgrades the native PC **Americas Mod Menu & Trainer** inside `darner.exe` with **100% complete Simplified Chinese / English localization** and **verified binary-level fixes across all 11 categories** (achieving full feature parity with XeMo's PS5 `Americas Menu v0.1.100`), alongside all `v4.1.4` **DXR 1.1 Hardware RT + 1440p HDR + DLSS Balanced + 4x Blackwell MFG** stability and VRAM breakthroughs:
+> - **Native PC Americas Mod Menu & Trainer (`v4.2.1`, `crates/darner-trainer` + `crates/darner-gpu` + `crates/darner-hle`):**
+>   - **100% Complete Bilingual UI (`中文 / English`, press `L`):** every menu header, row, badge, stepper, live telemetry readout, 26 location categories, 35 weather types, item/mod tags, and all 50+ engine toast notifications are fully localized. Press **`F4`** (keyboard) or **`R3 + D-Pad Right`** (gamepad) to toggle; **`/`** or **`Tab`** to search/type; set `DARNER_TRAINER=0` to disable.
+>   - **Complete Binary-Verified Fixes for Xbox Series `v1.0.2.1`:**
+>     1. **Money (`CInventory` SwissTable Direct Write):** walks the player inventory SwissTable (`inv->data +0x60/+0x68`) to directly write live cash (`[item + 0x18]`), with automatic unlocked-gate bootstrap when starting at `$0`. Supports **Fill Wallet (`$20,000`)**, `+$1,000` to `+$1,000,000`, and **Reset (`$0`)** with post-write verification.
+>     2. **Weapons & Items (Xbox Transaction Gate Unlock):** temporarily unlocks & cleanly restores the 4-slot Xbox transaction gate (`+0xabb6920`, stride `0xc58`) around `give_item_core (+0x4dd290)` plus exact `0xc0000001` owner fallback callbacks (`buf1[+0x50/+0x58/+0x60]`).
+>     3. **Wardrobe & Naked (Full Xbox Appearance Pipeline):** fixes `get_ped_comp7 (+0x50a16e0)` and inline chunk array layout (`+0x168`), and implements **Strip Me**, **Strip Nearest Ped (50 m)**, and **Click-to-Remove Single Piece** via the native async appearance pipeline (`+0x1ad8d40` / `+0x1ad8e10` / `+0x1ad8ab0` / `+0x27993d0` / `+0x27782f0` / `+0x27724c0`).
+>     4. **Mod Shop (`ExpandLookSet`):** reads the current vehicle's `LookSet` via `get_veh_look_comp (+0x4e68150)`, expands compatible recipes through `g_VehLookSetDB (+0xa922f20)` + `ExpandLookSet (+0x32ec820)` / `rage_free (+0x4d9c130)` + `g_VehRecipeDB (+0xab83eb8)`, with live fit/remove toggles and Max Performance / Max All.
+>     5. **Model Swap & NPC Spawner (`CREATE_PED`):** adds **Quick Characters (Lucia, Jason, Mandy)**, **Spawn Clone of Me**, **Spawn as NPC** toggle, and async `REQUEST_MODEL` + `CREATE_PED (0xb6c9bc961ebc05dd)` so all 3,727 ped models work anywhere.
+>     6. **Fun & Chaos (Real Explosions & Entity Cleanup):** uses `ADD_OWNED_EXPLOSION (0x9b2b2fe927b56e85)` with selectable explosion types (`0–70`) for Explode Ahead, Explode All Vehicles, and Meteor Shower; `get_ped_health_comp (+0x50dbe50)` + `set_ped_health (+0x1971180)` for Kill All Peds; and `delete_entity (+0x9ea7e0)` for deleting nearby vehicles & peds.
+>     7. **Player, Vehicle, Teleport & World Polish:** clean OFF restore for God Mode, Vehicle God Mode, and density multipliers, plus Refill Stamina and full `v4.2.0` features.
+>   - **Zero Game Assets in Repo (`docs/asset-policy.md`):** all engine discovery happens dynamically at runtime; optional user-generated preset lists live outside the repo at `%LOCALAPPDATA%\darner\americas_presets.json`.
 > - **All `v4.1.4` Stability, Rendering & VRAM Foundations Retained:**
 >   - **Zero Driving Crashes (`v4.1.4`):** Batch-Cull Heap Guard (`DARNER_CULL_FLOOR_MB=16`), async empty BLAS heap release (`release_aside`), stable DLSS reset, and upstream PR #318 / #52 / #341 / #334 / #274 / #225 + SandBar stability patches.
 >   - **Zero Rendering Artifacts (`v4.1.1`–`v4.1.4`):** `DARNER_NAN_SCRUB=1` night sky/specular NaN fix, `DARNER_QUAD_HELPERS` (PR #466), PR #347 volumetric masks, HWRT concurrent TLAS fix (PR #279), `DARNER_DLSS_PLANES_ORDER` sharp foliage edges.
